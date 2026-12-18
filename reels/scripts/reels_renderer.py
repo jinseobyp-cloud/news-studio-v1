@@ -1,0 +1,1013 @@
+#!/usr/bin/env python3
+"""
+reels_renderer.py — news-reels-v1 순수 Pillow + fonttools + OpenCV + FFmpeg 9:16 렌더링 엔진
+- MoviePy / ffmpeg-python 등 무거운 래퍼 라이브러리 없이 순수 Pillow + rawvideo pipe로만 동작합니다.
+- 출력 규격: 1080x1920, 30fps, H.264 (yuv420p, +faststart, bt709).
+- 안전구역: 상단 y>=220px, 하단 자막 y<=1380px, 우측 UI 회피 x<=900px, 3:4 프로필 그리드 y:240~1680px.
+"""
+
+import gc
+import json
+import math
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+from fontTools.ttLib import TTFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+
+SKILL_DIR = Path(__file__).resolve().parent.parent
+
+
+def _find_carousel_root() -> Path:
+    candidates = [
+        SKILL_DIR.parent / "carousel",
+        SKILL_DIR.parent / "news-carousel-v1",
+        SKILL_DIR.parent / "news-carousel-v1-main",
+        Path.home() / "Desktop" / "Antigravity IDE" / "news-carousel-v1-main",
+        Path.home() / "Desktop" / "Antigravity IDE" / "news-carousel-v1",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return candidates[0]
+
+
+DEFAULT_CAROUSEL_ROOT = _find_carousel_root()
+CAROUSEL_FONTS_DIR = DEFAULT_CAROUSEL_ROOT / "assets" / "fonts"
+
+REELS_W = 1080
+REELS_H = 1920
+SAFE_TOP_Y = 220
+SAFE_BOTTOM_Y = 1380
+SAFE_RIGHT_X = 900
+GRID_34_TOP_Y = 240
+GRID_34_BOTTOM_Y = 1680
+TEXT_LEFT_X = 70
+TEXT_MAX_W = 820  # x: 70 ~ 890px (우측 릴스 버튼 침범 방지)
+CREDIT_Y = 235
+
+COVER_FONT_SIZE = 90
+COVER_MIN_FONT_SIZE = 82
+COVER_LINE_HEIGHT = 1.22
+COVER_BAR_Y = 1335
+
+BODY_TITLE_FONT_SIZE = 50
+BODY_TEXT_FONT_SIZE = 35
+BODY_LINE_HEIGHT = 1.48
+BODY_TITLE_GAP = 22
+BODY_BOTTOM_LIMIT_Y = 1320
+BODY_MINI_LOGO_Y = 1355
+
+WHITE = (255, 255, 255, 255)
+BODY_COL = (242, 242, 245, 255)        # #F2F2F5
+MUTED_WHITE = (255, 255, 255, 195)
+SYM_LINE_COL = (255, 255, 255, 135)
+
+COLOR_MAP: Dict[str, Tuple[int, int, int, int]] = {
+    "base": WHITE,
+    "g": (255, 212, 71, 255),   # 골드 #FFD447
+    "r": (255, 77, 79, 255),    # 레드 #FF4D4F
+    "b": (77, 163, 255, 255),   # 블루 #4DA3FF
+}
+
+_FONT_CACHE: Dict[Tuple[str, int], ImageFont.FreeTypeFont] = {}
+_FONT_CMAP_CACHE: Dict[str, set] = {}
+_FACE_CASCADES: Optional[Tuple[cv2.CascadeClassifier, cv2.CascadeClassifier]] = None
+
+
+def _get_cascades() -> Tuple[cv2.CascadeClassifier, cv2.CascadeClassifier]:
+    global _FACE_CASCADES
+    if _FACE_CASCADES is None:
+        frontal = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        profile = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_profileface.xml")
+        _FACE_CASCADES = (frontal, profile)
+    return _FACE_CASCADES
+
+
+def _detect_faces(img: Image.Image) -> List[Tuple[int, int, int, int]]:
+    """OpenCV Haar Cascade로 얼굴 영역 [(x, y, w, h), ...]을 반환합니다."""
+    rgb = np.array(img.convert("RGB"))
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape[:2]
+    min_dim = max(28, int(round(min(w, h) * 0.05)))
+    frontal, profile = _get_cascades()
+    boxes: List[Tuple[int, int, int, int]] = []
+
+    if not frontal.empty():
+        for (x, y, fw, fh) in frontal.detectMultiScale(gray, 1.1, 5, minSize=(min_dim, min_dim)):
+            boxes.append((int(x), int(y), int(fw), int(fh)))
+    if not profile.empty():
+        for (x, y, fw, fh) in profile.detectMultiScale(gray, 1.1, 5, minSize=(min_dim, min_dim)):
+            boxes.append((int(x), int(y), int(fw), int(fh)))
+        flipped = cv2.flip(gray, 1)
+        for (fx, y, fw, fh) in profile.detectMultiScale(flipped, 1.1, 5, minSize=(min_dim, min_dim)):
+            boxes.append((int(w - fx - fw), int(y), int(fw), int(fh)))
+
+    boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
+    return boxes
+
+
+def _verify_font_has_korean(font_path: Path) -> bool:
+    """fontTools로 폰트에 한글 글리프가 포함되어 있는지 확인합니다."""
+    key = str(font_path)
+    if key not in _FONT_CMAP_CACHE:
+        try:
+            tt = TTFont(key, fontNumber=0)
+            cmap = tt.getBestCmap() or {}
+            _FONT_CMAP_CACHE[key] = set(cmap.keys())
+            tt.close()
+        except Exception:
+            _FONT_CMAP_CACHE[key] = set()
+    return ord("가") in _FONT_CMAP_CACHE[key]
+
+
+def load_pretendard(weight: str, size: int) -> ImageFont.FreeTypeFont:
+    """news-carousel-v1/assets/fonts/의 Pretendard를 우선 탐색해 로드합니다."""
+    cache_key = (weight, size)
+    if cache_key in _FONT_CACHE:
+        return _FONT_CACHE[cache_key]
+
+    candidates = [
+        CAROUSEL_FONTS_DIR / f"Pretendard-{weight}.otf",
+        CAROUSEL_FONTS_DIR / ("Pretendard-Bold.otf" if weight in ("ExtraBold", "Bold", "SemiBold") else "Pretendard-Regular.otf"),
+        Path(r"C:\Windows\Fonts\malgunbd.ttf") if weight in ("ExtraBold", "Bold", "SemiBold") else Path(r"C:\Windows\Fonts\malgun.ttf"),
+    ]
+    for cand in candidates:
+        if cand.exists() and _verify_font_has_korean(cand):
+            font = ImageFont.truetype(str(cand), size)
+            _FONT_CACHE[cache_key] = font
+            return font
+
+    font = ImageFont.load_default()
+    _FONT_CACHE[cache_key] = font
+    return font
+
+
+def _strip_emojis(text: str) -> str:
+    """Pretendard 폰트가 지원하지 않는 이모지/기호를 제거해 □ 네모 깨짐을 방지합니다."""
+    if not text:
+        return ""
+    emoji_pattern = re.compile(
+        "["
+        "\U0001F1E0-\U0001F1FF"
+        "\U0001F300-\U0001F5FF"
+        "\U0001F600-\U0001F64F"
+        "\U0001F680-\U0001F6FF"
+        "\U0001F700-\U0001F77F"
+        "\U0001F780-\U0001F7FF"
+        "\U0001F800-\U0001F8FF"
+        "\U0001F900-\U0001F9FF"
+        "\U0001FA00-\U0001FAFF"
+        "\U00002600-\U000027BF"
+        "\U0000FE00-\U0000FE0F"
+        "\U0000200D"
+        "]+",
+        flags=re.UNICODE,
+    )
+    cleaned = emoji_pattern.sub("", text)
+    return re.sub(r" {2,}", " ", cleaned).strip()
+
+
+def parse_highlight_tokens(text: str) -> List[Tuple[str, str]]:
+    """
+    {단어}, {g:단어}, {r:단어}, {b:단어}, [[단어]] 문법을 (텍스트, 색상키) 리스트로 파싱합니다.
+    """
+    if not text:
+        return []
+    text = _strip_emojis(text)
+    # [[단어]] -> {g:단어} 호환 변환
+    normalized = re.sub(r"\[\[([^\]]+)\]\]", r"{g:\1}", text)
+    segs: List[Tuple[str, str]] = []
+    pos = 0
+    for m in re.finditer(r"\{(?:([rgbg]):)?([^}]+)\}", normalized):
+        if m.start() > pos:
+            segs.append((normalized[pos:m.start()], "base"))
+        tag = (m.group(1) or "g").lower()
+        if tag not in COLOR_MAP:
+            tag = "g"
+        segs.append((m.group(2), tag))
+        pos = m.end()
+    if pos < len(normalized):
+        segs.append((normalized[pos:], "base"))
+    return segs
+
+
+def wrap_colored_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_w: int,
+) -> List[List[Tuple[str, str]]]:
+    """강조 색상을 유지한 채 공백/음절 단위로 줄바꿈합니다."""
+    out_lines: List[List[Tuple[str, str]]] = []
+    for raw in text.split("\n"):
+        segs = parse_highlight_tokens(raw)
+        tokens: List[Tuple[str, str]] = []
+        for s_txt, c_key in segs:
+            for part in re.split(r"(\s+)", s_txt):
+                if part:
+                    tokens.append((part, c_key))
+        cur: List[Tuple[str, str]] = []
+        cur_w = 0.0
+        for tok, ck in tokens:
+            tw = draw.textlength(tok, font=font)
+            if tok.isspace() and not cur:
+                continue
+            if cur and (cur_w + tw) > max_w and not tok.isspace():
+                while cur and cur[-1][0].isspace():
+                    cur.pop()
+                out_lines.append(cur)
+                cur = [(tok, ck)]
+                cur_w = tw
+            elif tw > max_w and not tok.isspace():
+                # 긴 단어 음절 단위 분할
+                for ch in tok:
+                    cw = draw.textlength(ch, font=font)
+                    if cur and (cur_w + cw) > max_w:
+                        out_lines.append(cur)
+                        cur = [(ch, ck)]
+                        cur_w = cw
+                    else:
+                        cur.append((ch, ck))
+                        cur_w += cw
+            else:
+                cur.append((tok, ck))
+                cur_w += tw
+        if cur:
+            while cur and cur[-1][0].isspace():
+                cur.pop()
+            if cur:
+                out_lines.append(cur)
+    return out_lines
+
+
+def _draw_shadow_text(
+    canvas: Image.Image,
+    xy: Tuple[float, float],
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    fill: Tuple[int, int, int, int],
+    shadow_offset: Tuple[int, int] = (0, 3),
+    shadow_blur: int = 8,
+    shadow_alpha: int = 165,
+    stroke_width: int = 0,
+    stroke_fill: Tuple[int, int, int, int] = (0, 0, 0, 210),
+) -> None:
+    text = _strip_emojis(text)
+    if not text:
+        return
+    layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+    sx, sy = xy[0] + shadow_offset[0], xy[1] + shadow_offset[1]
+    ld.text((sx, sy), text, font=font, fill=(0, 0, 0, shadow_alpha), stroke_width=stroke_width, stroke_fill=(0, 0, 0, shadow_alpha))
+    if shadow_blur > 0:
+        layer = layer.filter(ImageFilter.GaussianBlur(radius=shadow_blur))
+    canvas.alpha_composite(layer)
+    draw = ImageDraw.Draw(canvas)
+    draw.text(xy, text, font=font, fill=fill, stroke_width=stroke_width, stroke_fill=stroke_fill if stroke_width > 0 else None)
+
+
+def _draw_colored_lines(
+    canvas: Image.Image,
+    lines: List[List[Tuple[str, str]]],
+    start_x: int,
+    start_y: int,
+    font: ImageFont.FreeTypeFont,
+    line_gap: int = 12,
+    line_step: Optional[int] = None,
+    center_in_w: Optional[int] = None,
+    base_color: Optional[Tuple[int, int, int, int]] = None,
+) -> int:
+    """색상 강조 텍스트 줄들을 캔버스에 그리고, 마지막 줄 아래 Y좌표를 반환합니다."""
+    if not lines:
+        return start_y
+    draw = ImageDraw.Draw(canvas)
+    bbox = draw.textbbox((0, 0), "가Ag", font=font)
+    glyph_h = bbox[3] - bbox[1]
+    step_y = line_step if line_step is not None else (glyph_h + line_gap)
+
+    # 1패스: 은은한 드롭 섀도우 레이어
+    shadow_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow_layer)
+    y = start_y
+    line_positions: List[Tuple[float, int, List[Tuple[str, str]]]] = []
+    for line in lines:
+        total_w = sum(draw.textlength(t, font=font) for t, _ in line)
+        x = start_x + ((center_in_w - total_w) / 2.0 if center_in_w else 0.0)
+        line_positions.append((x, y, line))
+        cx = x
+        for tok, _ in line:
+            sd.text((cx, y + 3), tok, font=font, fill=(0, 0, 0, 155))
+            cx += draw.textlength(tok, font=font)
+        y += step_y
+
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=7))
+    canvas.alpha_composite(shadow_layer)
+
+    # 2패스: 본문 텍스트
+    draw = ImageDraw.Draw(canvas)
+    for x, ly, line in line_positions:
+        cx = x
+        for tok, ck in line:
+            col = (base_color if (ck == "base" and base_color is not None) else COLOR_MAP.get(ck, COLOR_MAP["base"]))
+            draw.text((cx, ly), tok, font=font, fill=col)
+            cx += draw.textlength(tok, font=font)
+    return y
+
+
+def _make_ambient_blur_bg(source: Image.Image, size: Tuple[int, int] = (REELS_W, REELS_H), brightness: float = 0.44, blur_radius: float = 28.0) -> Image.Image:
+    """artwork-shorts 방식의 ambient_blur_bg 풀블리드 배경을 생성합니다."""
+    w, h = size
+    sw, sh = source.size
+    scale = max(w / max(1, sw), h / max(1, sh))
+    rw, rh = max(w, round(sw * scale)), max(h, round(sh * scale))
+    resized = source.convert("RGB").resize((rw, rh), Image.Resampling.LANCZOS)
+    x0, y0 = (rw - w) // 2, (rh - h) // 2
+    cropped = resized.crop((x0, y0, x0 + w, y0 + h))
+    blurred = cropped.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+    return ImageEnhance.Brightness(blurred).enhance(brightness)
+
+
+_SCRIM_CACHE: Dict[Tuple[int, int, int, int, int], Image.Image] = {}
+
+
+def _apply_bottom_scrim(canvas: Image.Image, y_start: int = int(REELS_H * 0.42), y_end: int = REELS_H, max_alpha: int = 245) -> None:
+    """자막 가독성을 위한 부드러운 선형 하단 어둠 스크림(y=42%~100%, 바닥 alpha 245)을 합성합니다."""
+    key = (canvas.width, canvas.height, y_start, y_end, max_alpha)
+    scrim = _SCRIM_CACHE.get(key)
+    if scrim is None:
+        h = canvas.height
+        grad = np.zeros((h, 1, 4), dtype=np.uint8)
+        for y in range(max(0, y_start), min(h, y_end)):
+            t = (y - y_start) / max(1, (y_end - y_start))
+            grad[y, 0, 3] = int(round(max_alpha * t))
+        for y in range(min(h, y_end), h):
+            grad[y, 0, 3] = max_alpha
+        scrim = Image.fromarray(np.repeat(grad, canvas.width, axis=1), mode="RGBA")
+        _SCRIM_CACHE[key] = scrim
+    canvas.alpha_composite(scrim)
+
+
+def _affine_zoom_crop(
+    source: Image.Image,
+    out_w: int,
+    out_h: int,
+    center_x_norm: float,
+    center_y_norm: float,
+    zoom: float,
+) -> Image.Image:
+    """Pillow AFFINE 변환을 이용해 서브픽셀 지터 없이 부드러운 줌/패닝 크롭을 수행합니다."""
+    sw, sh = source.size
+    base_scale = max(out_w / max(1, sw), out_h / max(1, sh))
+    eff_scale = base_scale * zoom
+    view_w = out_w / eff_scale
+    view_h = out_h / eff_scale
+
+    cx = max(view_w / 2.0, min(sw - view_w / 2.0, center_x_norm * sw))
+    cy = max(view_h / 2.0, min(sh - view_h / 2.0, center_y_norm * sh))
+    x0 = cx - view_w / 2.0
+    y0 = cy - view_h / 2.0
+
+    inv_scale = 1.0 / eff_scale
+    matrix = (inv_scale, 0.0, x0, 0.0, inv_scale, y0)
+    src_rgb = source if source.mode == "RGB" else source.convert("RGB")
+    return src_rgb.transform(
+        (out_w, out_h),
+        Image.Transform.AFFINE,
+        matrix,
+        resample=Image.Resampling.BICUBIC,
+    )
+
+
+def _round_corners(img: Image.Image, radius: int) -> Image.Image:
+    rgba = img.convert("RGBA")
+    mask = Image.new("L", rgba.size, 0)
+    md = ImageDraw.Draw(mask)
+    md.rounded_rectangle([0, 0, rgba.width, rgba.height], radius=radius, fill=255)
+    rgba.putalpha(mask)
+    return rgba
+
+
+def _decide_cut_layout(source: Image.Image) -> Dict[str, Any]:
+    """
+    사진 비율 및 얼굴 위치를 분석해 레이아웃 모드를 결정합니다.
+    - 억지 액자 틀(블러 배경 + 둥근 사각형)을 배제하고, 모든 사진(세로/정방형/가로)을
+      9:16 풀화면(portrait_fullbleed) + OpenCV 얼굴 중심 보호 + 줌/패닝 모션으로 렌더링합니다.
+    """
+    sw, sh = source.size
+    upscale_9x16 = max(REELS_W / max(1, sw), REELS_H / max(1, sh))
+
+    faces = _detect_faces(source)
+    if faces:
+        fx, fy, fw, fh = faces[0]
+        cx_norm = (fx + fw * 0.5) / max(1, sw)
+        cy_norm = (fy + fh * 0.42) / max(1, sh)
+    else:
+        cx_norm, cy_norm = 0.5, 0.45
+
+    return {
+        "mode": "portrait_fullbleed",
+        "cx_norm": cx_norm,
+        "cy_norm": cy_norm,
+        "upscale": round(upscale_9x16, 2),
+        "faces_count": len(faces),
+        "face_box": faces[0] if faces else None,
+    }
+
+
+def _paste_logo_scaled(
+    canvas: Image.Image,
+    logo_path: Path,
+    target_h: int,
+    center_xy: Tuple[int, int],
+    opacity: float = 0.98,
+) -> Tuple[int, int]:
+    """채널 로고를 비율 유지하여 중앙 정렬로 합성하고 (w, h)를 반환합니다."""
+    if not logo_path or not logo_path.exists():
+        return (target_h, target_h)
+    try:
+        lg = Image.open(logo_path).convert("RGBA")
+        lw, lh = lg.size
+        target_w = max(1, int(round(lw * (target_h / max(1, lh)))))
+        lg = lg.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        if opacity < 1.0:
+            r, g, b, a = lg.split()
+            a = a.point(lambda v: int(round(v * opacity)))
+            lg = Image.merge("RGBA", (r, g, b, a))
+        px = int(round(center_xy[0] - target_w / 2))
+        py = int(round(center_xy[1] - target_h / 2))
+        canvas.alpha_composite(lg, (px, py))
+        return (target_w, target_h)
+    except Exception:
+        return (target_h, target_h)
+
+
+def _draw_dotted_line(
+    draw: ImageDraw.ImageDraw,
+    x0: float,
+    x1: float,
+    y: float,
+    step: float = 10.5,
+    radius: float = 1.5,
+    fill: Tuple[int, int, int, int] = SYM_LINE_COL,
+) -> None:
+    if x1 <= x0 + step:
+        return
+    cx = x0
+    while cx <= x1:
+        draw.ellipse([cx - radius, y - radius, cx + radius, y + radius], fill=fill)
+        cx += step
+
+
+def _draw_symmetry_footer(
+    canvas: Image.Image,
+    logo_path: Path,
+    left_label: str,
+    right_label: str,
+    center_y: int = COVER_BAR_Y,
+    left_x: int = TEXT_LEFT_X,
+    right_x: int = TEXT_LEFT_X + TEXT_MAX_W,
+) -> None:
+    """
+    표지 하단 대칭 바 (y = 1335px, x: 70 ~ 890px 안전구역 준수):
+    [brand_label] ····· [channel_logo.png] ····· [소문자 카테고리]
+    """
+    draw = ImageDraw.Draw(canvas)
+    f_label = load_pretendard("Regular", 25)
+
+    center_x = (left_x + right_x) // 2  # 480px (70~890 정중앙)
+    sym_h = 54
+    sw, _sh = _paste_logo_scaled(canvas, logo_path, target_h=sym_h, center_xy=(center_x, center_y), opacity=0.98)
+    sym_left = center_x - sw / 2
+    sym_right = center_x + sw / 2
+
+    l_bbox = draw.textbbox((0, 0), left_label, font=f_label)
+    l_w = l_bbox[2] - l_bbox[0]
+    l_h = l_bbox[3] - l_bbox[1]
+    l_px = left_x - l_bbox[0]
+    l_py = center_y - l_h / 2 - l_bbox[1]
+    draw.text((l_px, l_py), left_label, font=f_label, fill=MUTED_WHITE)
+
+    r_bbox = draw.textbbox((0, 0), right_label, font=f_label)
+    r_w = r_bbox[2] - r_bbox[0]
+    r_h = r_bbox[3] - r_bbox[1]
+    r_px = right_x - r_w - r_bbox[0]
+    r_py = center_y - r_h / 2 - r_bbox[1]
+    draw.text((r_px, r_py), right_label, font=f_label, fill=MUTED_WHITE)
+
+    gap = 20
+    dot_y = center_y + 1
+    _draw_dotted_line(draw, left_x + l_w + gap, sym_left - gap, dot_y, step=10.5, radius=1.5)
+    _draw_dotted_line(draw, sym_right + gap, right_x - r_w - gap, dot_y, step=10.5, radius=1.5)
+
+
+def _build_static_overlay_for_cut(
+    cut: Dict[str, Any],
+    profile: Dict[str, str],
+    is_preroll: bool = False,
+) -> Tuple[Image.Image, bool]:
+    """
+    컷의 정적 타이포그래피 오버레이를 투명 RGBA 레이어로 미리 생성합니다.
+    반환: (overlay_rgba, has_text_or_scrim)
+    """
+    overlay = Image.new("RGBA", (REELS_W, REELS_H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    role = cut.get("role", "body")
+    credit = str(cut.get("photo_credit") or "").strip()
+    headline = str(cut.get("headline") or "").strip()
+    subtext = str(cut.get("subtext") or "").strip()
+
+    # 우측 상단 ©사진 출처만 유지 (y = 235px, 외곽선 없이 은은한 드롭 섀도우)
+    if credit and not is_preroll:
+        f_credit = load_pretendard("SemiBold", 24)
+        cw = draw.textlength(credit, font=f_credit)
+        cx = SAFE_RIGHT_X - cw
+        _draw_shadow_text(
+            overlay, (cx, CREDIT_Y), credit, f_credit,
+            (255, 255, 255, 235), shadow_offset=(0, 2), shadow_blur=6, shadow_alpha=170,
+            stroke_width=0,
+        )
+
+    logo_path = Path(str(profile.get("logo_path") or ""))
+    brand_label = str(profile.get("brand_label") or profile.get("channel_handle", "").lstrip("@") or "news_reels").strip()
+    cat_label = str(cut.get("category") or "news").strip().lower()
+
+    if role == "loop_hook":
+        f_hl = load_pretendard("ExtraBold", COVER_FONT_SIZE)
+        hl_step = int(round(COVER_FONT_SIZE * COVER_LINE_HEIGHT))
+        lines = wrap_colored_text(draw, headline, f_hl, TEXT_MAX_W)[:3]
+        hl_h = len(lines) * hl_step
+        sub_h = (int(round(BODY_TEXT_FONT_SIZE * BODY_LINE_HEIGHT)) + BODY_TITLE_GAP) if subtext else 0
+        start_y = max(SAFE_TOP_Y + 80, BODY_BOTTOM_LIMIT_Y - hl_h - sub_h)
+        next_y = _draw_colored_lines(overlay, lines, TEXT_LEFT_X, start_y, f_hl, line_step=hl_step, base_color=WHITE)
+        if subtext:
+            f_sub = load_pretendard("Regular", BODY_TEXT_FONT_SIZE)
+            sub_lines = wrap_colored_text(draw, subtext, f_sub, TEXT_MAX_W)[:1]
+            sub_step = int(round(BODY_TEXT_FONT_SIZE * BODY_LINE_HEIGHT))
+            _draw_colored_lines(overlay, sub_lines, TEXT_LEFT_X, next_y + BODY_TITLE_GAP - 12, f_sub, line_step=sub_step, base_color=BODY_COL)
+        _paste_logo_scaled(overlay, logo_path, target_h=36, center_xy=(REELS_W // 2, BODY_MINI_LOGO_Y), opacity=0.65)
+        return overlay, True
+
+    if role == "cover" or is_preroll:
+        # 표지(Cut 1 & Frame 0): Pretendard ExtraBold 90px 고정, #FFFFFF, 줄간격 1.22, x=70, max_w=820
+        f_hl = load_pretendard("ExtraBold", COVER_FONT_SIZE)
+        hl_step = int(round(COVER_FONT_SIZE * COVER_LINE_HEIGHT))
+        hl_lines = wrap_colored_text(draw, headline, f_hl, TEXT_MAX_W)[:3]
+
+        # 대칭 바(y=1335, 높이 54 -> 상단 y=1308) 바로 위에 표지 제목 배치
+        title_bottom_target = COVER_BAR_Y - 27 - 36  # 1272px
+        total_hl_h = len(hl_lines) * hl_step
+        block_top = max(GRID_34_TOP_Y + 80, title_bottom_target - total_hl_h)
+
+        _draw_colored_lines(overlay, hl_lines, TEXT_LEFT_X, block_top, f_hl, line_step=hl_step, base_color=WHITE)
+        _draw_symmetry_footer(
+            overlay,
+            logo_path=logo_path,
+            left_label=brand_label,
+            right_label=cat_label,
+            center_y=COVER_BAR_Y,
+            left_x=TEXT_LEFT_X,
+            right_x=TEXT_LEFT_X + TEXT_MAX_W,
+        )
+        return overlay, True
+
+    # 본문 컷 (role == "body"): 제목과 본문이 모두 비어 있는 순수 사진 컷이면 그라데이션 & 미니 로고 생략
+    if not headline and not subtext:
+        return overlay, False
+
+    # 소제목: Pretendard ExtraBold 50px 고정, #FFFFFF
+    # 본문: Pretendard Regular 35px 고정, #F2F2F5, 줄간격 1.48, 소제목-본문 간격 22px
+    f_hl = load_pretendard("ExtraBold", BODY_TITLE_FONT_SIZE)
+    f_sub = load_pretendard("Regular", BODY_TEXT_FONT_SIZE)
+
+    hl_lines = wrap_colored_text(draw, headline, f_hl, TEXT_MAX_W)[:2] if headline else []
+    sub_lines = wrap_colored_text(draw, subtext, f_sub, TEXT_MAX_W)[:3] if subtext else []
+
+    hl_step = int(round(BODY_TITLE_FONT_SIZE * 1.25))
+    sub_step = int(round(BODY_TEXT_FONT_SIZE * BODY_LINE_HEIGHT))
+
+    hl_h = len(hl_lines) * hl_step if hl_lines else 0
+    gap_h = BODY_TITLE_GAP if (hl_lines and sub_lines) else 0
+    sub_h = ((len(sub_lines) - 1) * sub_step + BODY_TEXT_FONT_SIZE) if sub_lines else 0
+
+    # 본문 마지막 줄 끝이 y <= 1320px 안에 들어오도록 아래에서 위로 정렬
+    if sub_lines:
+        block_h = hl_h + gap_h + sub_h
+    else:
+        block_h = ((len(hl_lines) - 1) * hl_step + BODY_TITLE_FONT_SIZE) if hl_lines else 0
+
+    cur_y = max(SAFE_TOP_Y + 80, BODY_BOTTOM_LIMIT_Y - block_h)
+
+    if hl_lines:
+        cur_y = _draw_colored_lines(overlay, hl_lines, TEXT_LEFT_X, cur_y, f_hl, line_step=hl_step, base_color=WHITE)
+    if sub_lines:
+        sub_start_y = (cur_y - (hl_step - BODY_TITLE_FONT_SIZE) + BODY_TITLE_GAP) if hl_lines else cur_y
+        _draw_colored_lines(overlay, sub_lines, TEXT_LEFT_X, sub_start_y, f_sub, line_step=sub_step, base_color=BODY_COL)
+
+    # 본문 컷 하단 중앙 (x=540, y=1355) 36x36px 반투명(65%) 미니 로고
+    _paste_logo_scaled(overlay, logo_path, target_h=36, center_xy=(REELS_W // 2, BODY_MINI_LOGO_Y), opacity=0.65)
+    return overlay, True
+
+
+def _render_ending_frame(cut: Dict[str, Any], profile: Dict[str, str], source_img: Image.Image) -> Image.Image:
+    """엔딩 컷: 표지 사진 45% 반투명 실루엣 배경 + transparent_outline 배지 + 댓글 유도 질문 1줄."""
+    layout = _decide_cut_layout(source_img)
+    bg = _affine_zoom_crop(source_img, REELS_W, REELS_H, layout["cx_norm"], layout["cy_norm"], 1.03)
+    bg = bg.filter(ImageFilter.GaussianBlur(radius=6))
+    canvas = bg.convert("RGBA")
+    tint = Image.new("RGBA", (REELS_W, REELS_H), (0, 0, 0, 115))
+    canvas.alpha_composite(tint)
+    draw = ImageDraw.Draw(canvas)
+
+    # 상단 안내 문구 (y >= 420)
+    lead = str(cut.get("ending_lead") or "오늘의 핵심 브리핑").strip()
+    channel_ko = str(profile.get("channel_name_ko") or "뉴스 릴스").strip()
+    f_lead = load_pretendard("Regular", 36)
+    f_ch = load_pretendard("Bold", 46)
+
+    lw1 = draw.textlength(lead, font=f_lead)
+    _draw_shadow_text(canvas, ((REELS_W - lw1) / 2, 520), lead, f_lead, (235, 235, 240, 235))
+    line2 = f"'{channel_ko}'과 함께하세요."
+    lw2 = draw.textlength(line2, font=f_ch)
+    _draw_shadow_text(canvas, ((REELS_W - lw2) / 2, 580), line2, f_ch, (255, 255, 255, 255))
+
+    # transparent_outline 팔로우 배지 (540x104, radius=14, 완전 투명 바탕 + 2px 흰색 테두리)
+    # 별도 RGBA 레이어에 fill=None으로 그린 뒤 alpha_composite 해야 배경 실루엣이 그대로 비칩니다.
+    rect_w, rect_h = 540, 104
+    rect_x = (REELS_W - rect_w) // 2
+    rect_y = 720
+    box_layer = Image.new("RGBA", (REELS_W, REELS_H), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(box_layer)
+    bd.rounded_rectangle(
+        [rect_x, rect_y, rect_x + rect_w, rect_y + rect_h],
+        radius=14,
+        fill=(0, 0, 0, 0),
+        outline=(255, 255, 255, 240),
+        width=2,
+    )
+    canvas.alpha_composite(box_layer)
+    draw = ImageDraw.Draw(canvas)
+
+    logo_sz = 58
+    logo_x = rect_x + 26
+    logo_y = rect_y + (rect_h - logo_sz) // 2
+    logo_path = Path(str(profile.get("logo_path") or ""))
+    if logo_path.exists():
+        try:
+            lg = Image.open(logo_path).convert("RGBA")
+            lg = lg.resize((logo_sz, logo_sz), Image.Resampling.LANCZOS)
+            canvas.alpha_composite(lg, (logo_x, logo_y))
+        except Exception:
+            pass
+
+    btn_w, btn_h = 122, 52
+    btn_x = rect_x + rect_w - btn_w - 24
+    btn_y = rect_y + (rect_h - btn_h) // 2
+    draw.rounded_rectangle([btn_x, btn_y, btn_x + btn_w, btn_y + btn_h], radius=11, fill=(74, 108, 247, 255))
+
+    f_badge = load_pretendard("Bold", 30)
+    fb = draw.textbbox((0, 0), "팔로우", font=f_badge)
+    draw.text(
+        (btn_x + (btn_w - (fb[2] - fb[0])) / 2 - fb[0], btn_y + (btn_h - (fb[3] - fb[1])) / 2 - fb[1]),
+        "팔로우",
+        font=f_badge,
+        fill=(255, 255, 255, 255),
+    )
+
+    brand_txt = str(profile.get("brand_label") or profile.get("channel_handle", "").lstrip("@") or "news_reels")
+    hb = draw.textbbox((0, 0), brand_txt, font=f_badge)
+    mid_left = logo_x + logo_sz + 14
+    mid_right = btn_x - 14
+    hx = mid_left + ((mid_right - mid_left) - (hb[2] - hb[0])) / 2 - hb[0]
+    hy = rect_y + (rect_h - (hb[3] - hb[1])) / 2 - hb[1]
+    _draw_shadow_text(canvas, (hx, hy), brand_txt, f_badge, (255, 255, 255, 255), shadow_blur=4, shadow_alpha=120)
+
+    # 댓글 유도 질문 1줄 (이모지 제거 후 안전구역 y <= 1380, x <= 900 안)
+    question = _strip_emojis(str(cut.get("headline") or ""))
+    if question:
+        f_q = load_pretendard("SemiBold", 36)
+        q_lines = wrap_colored_text(draw, question, f_q, TEXT_MAX_W)[:2]
+        _draw_colored_lines(canvas, q_lines, TEXT_LEFT_X, 940, f_q, line_gap=10, center_in_w=TEXT_MAX_W)
+
+    return canvas.convert("RGB")
+
+
+MOTION_SEQUENCE: Tuple[str, ...] = ("zoom_in", "zoom_out", "pan_left", "pan_right")
+
+
+def _compute_motion_params(
+    motion_type: str,
+    cx_norm: float,
+    cy_norm: float,
+    progress: float,
+    sw: int,
+    sh: int,
+    out_w: int,
+    out_h: int,
+    face_box: Optional[Tuple[int, int, int, int]],
+) -> Tuple[float, float, float]:
+    """
+    ease_out 곡선(1 - (1 - t)^2)을 적용해 4가지 카메라 모션(zoom_in, zoom_out, pan_left, pan_right)의
+    (center_x_norm, center_y_norm, zoom)을 계산합니다. OpenCV 얼굴 영역이 잘리지 않도록 보호합니다.
+    """
+    t = max(0.0, min(1.0, progress))
+    eased = 1.0 - (1.0 - t) ** 2
+
+    if motion_type == "zoom_in":
+        return cx_norm, cy_norm, 1.00 + 0.13 * eased
+    if motion_type == "zoom_out":
+        return cx_norm, cy_norm, 1.13 - 0.13 * eased
+
+    zoom = 1.12
+    eff_scale = max(out_w / max(1, sw), out_h / max(1, sh)) * zoom
+    view_w = out_w / max(1e-6, eff_scale)
+    half_vw_norm = (view_w * 0.5) / max(1, sw)
+
+    lo = half_vw_norm
+    hi = 1.0 - half_vw_norm
+    if face_box is not None and sw > 0:
+        fx, _fy, fw, _fh = face_box
+        margin = view_w * 0.08
+        f_lo = (fx + fw + margin - view_w * 0.5) / sw
+        f_hi = (fx - margin + view_w * 0.5) / sw
+        if f_hi > f_lo:
+            lo = max(lo, f_lo)
+            hi = min(hi, f_hi)
+
+    if hi <= lo + 0.005:
+        # 가로 여유가 거의 없으면 부드러운 줌인으로 대체
+        return cx_norm, cy_norm, 1.00 + 0.12 * eased
+
+    span_lo = max(lo, cx_norm - 0.08)
+    span_hi = min(hi, cx_norm + 0.08)
+    if span_hi <= span_lo + 0.005:
+        span_lo, span_hi = lo, hi
+
+    if motion_type == "pan_left":
+        cur_cx = span_hi - (span_hi - span_lo) * eased
+    else:  # pan_right
+        cur_cx = span_lo + (span_hi - span_lo) * eased
+    return cur_cx, cy_norm, zoom
+
+
+def _render_cut_frame(
+    source: Image.Image,
+    layout_info: Dict[str, Any],
+    overlay: Image.Image,
+    ambient_bg: Optional[Image.Image],
+    progress: float,
+    role: str,
+    motion_type: str = "zoom_in",
+    apply_scrim: bool = True,
+) -> Image.Image:
+    """컷의 특정 진행도(0.0 ~ 1.0)에 해당하는 1080x1920 RGB 프레임을 렌더링합니다."""
+    mode = layout_info["mode"]
+    cx = layout_info["cx_norm"]
+    cy = layout_info["cy_norm"]
+    face_box = layout_info.get("face_box")
+    sw, sh = source.size
+
+    if mode == "portrait_fullbleed":
+        cur_cx, cur_cy, zoom = _compute_motion_params(
+            motion_type, cx, cy, progress, sw, sh, REELS_W, REELS_H, face_box
+        )
+        base = _affine_zoom_crop(source, REELS_W, REELS_H, cur_cx, cur_cy, zoom).convert("RGBA")
+        if apply_scrim:
+            _apply_bottom_scrim(base, y_start=int(REELS_H * 0.42), y_end=REELS_H, max_alpha=245)
+        base.alpha_composite(overlay)
+        return base.convert("RGB")
+
+    # ambient_magazine: 블러 배경 + 둥근 모서리 매거진 프레임 + 4종 ease_out 모션
+    canvas = (ambient_bg.copy() if ambient_bg is not None else _make_ambient_blur_bg(source)).convert("RGBA")
+
+    max_frame_w = 940
+    max_frame_h = 640
+    fit_scale = min(max_frame_w / max(1, sw), max_frame_h / max(1, sh))
+    fw = max(320, int(round(sw * fit_scale)))
+    fh = max(240, int(round(sh * fit_scale)))
+
+    cur_cx, cur_cy, zoom = _compute_motion_params(
+        motion_type, cx, cy, progress, sw, sh, fw, fh, face_box
+    )
+    inner = _affine_zoom_crop(source, fw, fh, cur_cx, cur_cy, zoom)
+    rounded = _round_corners(inner, radius=26)
+
+    fx = (REELS_W - fw) // 2
+    fy = 320 if role == "body" else 290
+    if fy + fh > 980:
+        fy = max(SAFE_TOP_Y + 60, 980 - fh)
+
+    # 은은한 드롭 섀도우
+    shadow = Image.new("RGBA", (fw + 36, fh + 36), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow)
+    sd.rounded_rectangle([18, 18, fw + 18, fh + 18], radius=26, fill=(0, 0, 0, 145))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=14))
+    canvas.alpha_composite(shadow, (fx - 18, fy - 10))
+
+    canvas.alpha_composite(rounded, (fx, fy))
+    bd = ImageDraw.Draw(canvas)
+    bd.rounded_rectangle([fx, fy, fx + fw, fy + fh], radius=26, outline=(255, 255, 255, 75), width=2)
+
+    if apply_scrim:
+        _apply_bottom_scrim(canvas, y_start=int(REELS_H * 0.42), y_end=REELS_H, max_alpha=245)
+    canvas.alpha_composite(overlay)
+    return canvas.convert("RGB")
+
+
+def save_debug_safezone_grid(sample_frame: Image.Image, out_path: Path) -> None:
+    """안전구역과 3:4 프로필 그리드를 눈으로 확인할 수 있는 debug_safezone_grid.jpg를 저장합니다."""
+    canvas = sample_frame.convert("RGBA")
+    ov = Image.new("RGBA", (REELS_W, REELS_H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+
+    # 위험 구역 표시 (반투명 빨강)
+    od.rectangle([0, 0, REELS_W, SAFE_TOP_Y], fill=(255, 60, 60, 65))
+    od.rectangle([0, SAFE_BOTTOM_Y, REELS_W, REELS_H], fill=(255, 60, 60, 55))
+    od.rectangle([SAFE_RIGHT_X, SAFE_TOP_Y, REELS_W, SAFE_BOTTOM_Y], fill=(255, 165, 0, 55))
+
+    # 안전 경계선
+    od.line([(0, SAFE_TOP_Y), (REELS_W, SAFE_TOP_Y)], fill=(255, 80, 80, 230), width=3)
+    od.line([(0, SAFE_BOTTOM_Y), (REELS_W, SAFE_BOTTOM_Y)], fill=(255, 80, 80, 230), width=3)
+    od.line([(SAFE_RIGHT_X, 0), (SAFE_RIGHT_X, REELS_H)], fill=(255, 180, 0, 230), width=3)
+
+    # 3:4 프로필 그리드 안전선 (y: 240 ~ 1680)
+    od.rectangle([4, GRID_34_TOP_Y, REELS_W - 4, GRID_34_BOTTOM_Y], outline=(60, 240, 140, 230), width=4)
+
+    canvas.alpha_composite(ov)
+    draw = ImageDraw.Draw(canvas)
+    f_lbl = load_pretendard("Bold", 24)
+    draw.text((24, 178), f"TOP SAFE LIMIT y={SAFE_TOP_Y}px", font=f_lbl, fill=(255, 220, 220, 255))
+    draw.text((24, GRID_34_TOP_Y + 8), f"3:4 PROFILE GRID TOP y={GRID_34_TOP_Y}px", font=f_lbl, fill=(120, 255, 170, 255))
+    draw.text((24, SAFE_BOTTOM_Y + 12), f"SUBTITLE LIMIT y={SAFE_BOTTOM_Y}px (UI DANGER BELOW)", font=f_lbl, fill=(255, 220, 220, 255))
+    draw.text((24, GRID_34_BOTTOM_Y - 36), f"3:4 PROFILE GRID BOTTOM y={GRID_34_BOTTOM_Y}px", font=f_lbl, fill=(120, 255, 170, 255))
+    draw.text((SAFE_RIGHT_X - 240, 680), f"RIGHT UI LIMIT x={SAFE_RIGHT_X}px", font=f_lbl, fill=(255, 215, 120, 255))
+
+    canvas.convert("RGB").save(out_path, format="JPEG", quality=90)
+
+
+def render_reels_video(
+    reels_bible: Dict[str, Any],
+    out_dir: Path,
+    bgm_path: Optional[Path] = None,
+    disable_preroll: bool = False,
+) -> Dict[str, Any]:
+    """reels_bible.json을 읽어 final_reels.mp4와 debug_safezone_grid.jpg를 생성합니다."""
+    ffmpeg_exe = shutil.which("ffmpeg")
+    if not ffmpeg_exe:
+        raise RuntimeError("시스템에 ffmpeg가 설치되어 있지 않습니다.")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final_mp4 = out_dir / "final_reels.mp4"
+    debug_grid = out_dir / "debug_safezone_grid.jpg"
+    ffmpeg_log = out_dir / "ffmpeg_render.log"
+
+    fps = int(reels_bible.get("fps") or 30)
+    profile = reels_bible.get("profile") or {}
+    cuts = reels_bible.get("cuts") or []
+    if not cuts:
+        raise ValueError("렌더링할 컷(cuts)이 비어 있습니다.")
+
+    preroll_cfg = reels_bible.get("preroll") or {}
+    use_preroll = bool(preroll_cfg.get("enabled", False)) and not disable_preroll
+    preroll_frames = max(1, round(float(preroll_cfg.get("duration_sec") or 0.13) * fps)) if use_preroll else 0
+
+    # 컷별 프레임 수 및 레이아웃 메타만 먼저 계산 (메모리 절약을 위해 이미지는 1컷씩 지연 로드)
+    cut_meta: List[Dict[str, Any]] = []
+    for cut in cuts:
+        img_path = Path(str(cut.get("image_path") or ""))
+        if not img_path.exists():
+            raise FileNotFoundError(f"컷 이미지를 찾을 수 없습니다: {img_path}")
+        role = str(cut.get("role") or "body")
+        n_frames = max(1, round(float(cut.get("duration_sec") or 4.0) * fps))
+        cut_meta.append({"cut": cut, "img_path": img_path, "role": role, "n_frames": n_frames})
+
+    total_frames = preroll_frames + sum(m["n_frames"] for m in cut_meta)
+    total_dur = total_frames / float(fps)
+
+    # 오디오 입력 및 필터 구성 (BGM 있으면 -16 LUFS + 페이드, 없으면 무음 스테레오)
+    if bgm_path and bgm_path.exists():
+        fade_out_start = max(0.2, total_dur - 1.0)
+        input_args = ["-stream_loop", "-1", "-i", str(bgm_path)]
+        audio_filter = (
+            f"[1:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d=0.6,afade=t=out:st={fade_out_start:.3f}:d=1.0,"
+            f"loudnorm=I=-16:TP=-1.5:LRA=11,aformat=sample_rates=48000:channel_layouts=stereo[aout]"
+        )
+    else:
+        input_args = ["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={total_dur:.3f}"]
+        audio_filter = "[1:a]anull[aout]"
+
+    cmd = [
+        ffmpeg_exe, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pixel_format", "rgb24",
+        "-video_size", f"{REELS_W}x{REELS_H}", "-framerate", str(fps), "-i", "pipe:0",
+        *input_args,
+        "-filter_complex", audio_filter,
+        "-map", "0:v:0", "-map", "[aout]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+        "-threads:v", "1", "-x264-params", "rc-lookahead=5:bframes=0",
+        "-pix_fmt", "yuv420p",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        "-frames:v", str(total_frames),
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-t", f"{total_dur:.3f}",
+        "-movflags", "+faststart",
+        str(final_mp4),
+    ]
+
+    sample_debug_frame: Optional[Image.Image] = None
+    cut_layouts: List[str] = []
+    with ffmpeg_log.open("wb") as logf:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=logf, bufsize=1024 * 1024)
+        assert proc.stdin is not None
+        try:
+            # 1) 0.00초 커버 프리롤 (frame0_flash)
+            if preroll_frames > 0:
+                first_meta = cut_meta[0]
+                first_src = Image.open(first_meta["img_path"]).convert("RGB")
+                first_layout = _decide_cut_layout(first_src)
+                first_amb = _make_ambient_blur_bg(first_src) if first_layout["mode"] == "ambient_magazine" else None
+                preroll_overlay, preroll_has_scrim = _build_static_overlay_for_cut(first_meta["cut"], profile, is_preroll=True)
+                preroll_img = _render_cut_frame(first_src, first_layout, preroll_overlay, first_amb, 0.0, "cover", apply_scrim=preroll_has_scrim)
+                preroll_buf = memoryview(np.ascontiguousarray(preroll_img))
+                for _ in range(preroll_frames):
+                    proc.stdin.write(preroll_buf)
+                del first_src, first_amb, preroll_overlay, preroll_img, preroll_buf
+                gc.collect()
+
+            # 2) 본편 + 엔딩 프레임 스트리밍 (1컷씩 로드 후 즉시 해제)
+            for c_idx, meta in enumerate(cut_meta):
+                cut = meta["cut"]
+                role = meta["role"]
+                n_fr = meta["n_frames"]
+                src = Image.open(meta["img_path"]).convert("RGB")
+
+                if role == "ending":
+                    cut_layouts.append("ending_silhouette")
+                    ending_img = _render_ending_frame(cut, profile, src)
+                    ebuf = memoryview(np.ascontiguousarray(ending_img))
+                    for _ in range(n_fr):
+                        proc.stdin.write(ebuf)
+                    del src, ending_img, ebuf
+                else:
+                    layout_info = _decide_cut_layout(src)
+                    motion_type = MOTION_SEQUENCE[c_idx % len(MOTION_SEQUENCE)]
+                    cut_layouts.append(f"{layout_info['mode']}({motion_type})")
+                    overlay, has_scrim = _build_static_overlay_for_cut(cut, profile, is_preroll=False)
+                    ambient_bg = _make_ambient_blur_bg(src) if layout_info["mode"] == "ambient_magazine" else None
+                    for fi in range(n_fr):
+                        prog = fi / max(1, n_fr - 1)
+                        frame = _render_cut_frame(src, layout_info, overlay, ambient_bg, prog, role, motion_type=motion_type, apply_scrim=has_scrim)
+                        if sample_debug_frame is None and (c_idx == 0 and fi == min(15, n_fr - 1)):
+                            sample_debug_frame = frame.copy()
+                        proc.stdin.write(memoryview(np.ascontiguousarray(frame)))
+                        del frame
+                    del src, overlay, ambient_bg
+                gc.collect()
+
+            proc.stdin.close()
+        except Exception:
+            proc.kill()
+            raise
+        ret = proc.wait()
+        if ret != 0:
+            err_msg = ffmpeg_log.read_text(encoding="utf-8", errors="ignore")
+            raise RuntimeError(f"FFmpeg 렌더링 실패 (exit={ret}):\n{err_msg}")
+
+    if sample_debug_frame is None:
+        sample_debug_frame = Image.new("RGB", (REELS_W, REELS_H), (20, 22, 28))
+    save_debug_safezone_grid(sample_debug_frame, debug_grid)
+
+    return {
+        "final_reels_mp4": str(final_mp4),
+        "debug_safezone_grid_jpg": str(debug_grid),
+        "total_frames": total_frames,
+        "duration_sec": round(total_dur, 2),
+        "cut_layouts": cut_layouts,
+    }
+
+
+def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="reels_bible.json -> final_reels.mp4 렌더링")
+    parser.add_argument("--bible", required=True, help="reels_bible.json 경로")
+    parser.add_argument("--out-dir", required=True, help="결과물 저장 폴더")
+    parser.add_argument("--bgm", default="", help="배경음악 파일 경로 (선택)")
+    parser.add_argument("--no-preroll", action="store_true", help="0.13초 커버 프리롤 비활성화")
+    args = parser.parse_args()
+
+    bible_data = json.loads(Path(args.bible).read_text(encoding="utf-8"))
+    bgm = Path(args.bgm) if args.bgm.strip() else None
+    result = render_reels_video(bible_data, Path(args.out_dir), bgm_path=bgm, disable_preroll=args.no_preroll)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

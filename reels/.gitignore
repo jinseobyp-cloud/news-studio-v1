@@ -1,0 +1,16 @@
+# 개인 계정명·로고 (각 PC별로 따로 설정하며 GitHub에 올리지 않음)
+local_profile/
+
+# 결과물 및 대용량 미디어 파일
+output/
+*.mp4
+*.jpg
+*.jpeg
+*.png
+!local_profile.example/*.png
+
+# 환경변수·로그·파이썬 캐시
+.env
+*.log
+__pycache__/
+*.pyc
