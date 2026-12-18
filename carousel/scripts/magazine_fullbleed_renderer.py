@@ -26,9 +26,9 @@ import logo_generator
 from profile_loader import get_profile_logo_path, load_local_profile
 
 CARD_W, CARD_H = 1080, 1350
-COVER_FONT_SIZE = 90
-COVER_MIN_FONT_SIZE = 82
-COVER_LINE_HEIGHT = 1.22
+COVER_FONT_SIZE = 98
+COVER_MIN_FONT_SIZE = 90
+COVER_LINE_HEIGHT = 1.18
 BODY_TITLE_FONT_SIZE = 50
 BODY_TEXT_FONT_SIZE = 35
 BODY_LINE_HEIGHT = 1.48
@@ -507,10 +507,10 @@ def _render_cover(
         slide, base_dir, fallback_idx=0, card_w=CARD_W, card_h=CARD_H
     )
 
-    pad_x = 70
-    max_w = CARD_W - pad_x * 2  # x: 70 ~ 1010px (940px)
+    pad_x = 64
+    max_w = CARD_W - pad_x * 2  # x: 64 ~ 1016px (952px)
 
-    # 제목 (Pretendard ExtraBold) — 90px 고정 (자동 축소 없음, 어절 단위 최대 3줄 줄바꿈)
+    # 제목 (Pretendard ExtraBold) — 98px 고정 (자동 축소 없음, 어절 단위 최대 3줄 줄바꿈)
     measure_draw = ImageDraw.Draw(bg)
     title_text = _strip_markup(slide.get("headline") or bible.get("title") or "")
     f_title = _load_pretendard("ExtraBold", COVER_FONT_SIZE)

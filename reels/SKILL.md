@@ -65,7 +65,7 @@ python scripts/pipeline.py --from-carousel "C:\Users\jinse\OneDrive\바탕 화�
   - 우측 UI 회피: `x <= 900px` (텍스트 영역 `x: 70 ~ 890px`, 최대 폭 `820px`)
   - 3:4 프로필 그리드 안전선: `y: 240 ~ 1680px`
 - **카드뉴스 미니멀 타이포그래피 통일 규격 (`news-carousel-v1` 매거진 포맷 100% 동일)**:
-  - **표지(Cut 1 & Frame 0)**: `Pretendard ExtraBold` **`90px`** 고정(`min_font_size = 82px`), 순백색 `#FFFFFF`, 줄간격 `1.22`, 외곽선 제거 + 은은한 드롭 섀도우, 노란색 카테고리 박스 제거. 표지 하단 `y = 1335px`에 `[brand_label] ····· [channel_logo.png] ····· [소문자 카테고리]` 대칭 점선 바 배치.
+  - **표지(Cut 1 & Frame 0)**: `Pretendard ExtraBold` **`98px`** 고정(`min_font_size = 90px`), 순백색 `#FFFFFF`, 줄간격 `1.18`, `x = 64px`, 최대 폭 `840px`(`64 ~ 904px`), 외곽선 제거 + 은은한 드롭 섀도우, 노란색 카테고리 박스 제거. 표지 하단 `y = 1335px`에 `[brand_label] ····· [channel_logo.png] ····· [소문자 카테고리]` 대칭 점선 바 배치.
   - **본문 컷(Cut 2~N)**: `#01`/`#02` 번호 라벨 제거. 소제목 `Pretendard ExtraBold` **`50px`**(`#FFFFFF`), 본문 `Pretendard Regular` **`35px`**(`#F2F2F5`, 줄간격 `1.48`, 소제목-본문 간격 `22px`). 하단 중앙(`x = 540px, y = 1355px`) `36×36px` 반투명(`65%`) 미니 로고 배치.
   - **하단 암부 그라데이션(`bottom_scrim`)**: 글씨가 있는 컷에 `y = 42% ~ 100%` 선형 검은색 그라데이션(바닥 alpha `245`) 적용. 제목·본문이 모두 없는 순수 사진 컷은 그라데이션과 미니 로고 자동 생략.
 - **엔딩 카드 (`25s_press_briefing`)**: 표지 사진 45% 반투명 실루엣 배경 + `transparent_outline` 팔로우 배지(`channel_logo.png` + 계정명 + 파란 팔로우 버튼) + 댓글 유도 질문 1줄(이모지 깨짐 방지).

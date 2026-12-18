@@ -6,8 +6,8 @@ description: news-carousel-v1(4:5 매거진 카드뉴스)과 news-reels-v1(9:16 
 # news-studio-v1 통합 실행 규칙
 
 ## 1. 폴더 구조
-- `carousel/`: `news-carousel-v1` 엔진 (14대 QA 게이트, 복수 주인공 개별 Anchor + 제3자 혼입 원천 차단, 네이트판 `#contentArea` 수집, `magazine_fullbleed` 단일 테마, 90px/50px/35px 타이포그래피).
-- `reels/`: `news-reels-v1` 엔진 (`25s_press_briefing` / `7s_loop_hook`, 카드뉴스 통일 타이포그래피, `y=42%~100%` alpha `245` `bottom_scrim`, 분야별/랜덤 BGM 자동 선택).
+- `carousel/`: `news-carousel-v1` 엔진 (14대 QA 게이트, 복수 주인공 개별 Anchor + 제3자 혼입 원천 차단, 네이트판 `#contentArea` 수집, `magazine_fullbleed` 단일 테마, 표지 **98px**(최소 90px, 줄간격 1.18) / 본문 **50px·35px** 타이포그래피).
+- `reels/`: `news-reels-v1` 엔진 (`25s_press_briefing` / `7s_loop_hook`, 표지 **98px**(최소 90px, 줄간격 1.18, `x=64`, 최대 폭 `840px`) / 본문 **50px·35px** 통일 타이포그래피, `y=42%~100%` alpha `245` `bottom_scrim`, 분야별/랜덤 BGM 자동 선택).
 - `local_profile/`: 공용 프로필(`profile.json`, `channel_logo.png`, `channel_logo_dark.png`). `carousel/`과 `reels/` 모두 이 폴더를 최우선으로 참조하며, 없으면 `local_profile.example/`로 fallback한다.
 
 ## 2. 통합 실행기 (`run.py`)

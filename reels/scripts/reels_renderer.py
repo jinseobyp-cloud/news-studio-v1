@@ -51,9 +51,11 @@ TEXT_LEFT_X = 70
 TEXT_MAX_W = 820  # x: 70 ~ 890px (우측 릴스 버튼 침범 방지)
 CREDIT_Y = 235
 
-COVER_FONT_SIZE = 90
-COVER_MIN_FONT_SIZE = 82
-COVER_LINE_HEIGHT = 1.22
+COVER_LEFT_X = 64
+COVER_MAX_W = 840  # x: 64 ~ 904px (우측 릴스 버튼 침범 방지)
+COVER_FONT_SIZE = 98
+COVER_MIN_FONT_SIZE = 90
+COVER_LINE_HEIGHT = 1.18
 COVER_BAR_Y = 1335
 
 BODY_TITLE_FONT_SIZE = 50
@@ -555,17 +557,17 @@ def _build_static_overlay_for_cut(
         return overlay, True
 
     if role == "cover" or is_preroll:
-        # 표지(Cut 1 & Frame 0): Pretendard ExtraBold 90px 고정, #FFFFFF, 줄간격 1.22, x=70, max_w=820
+        # 표지(Cut 1 & Frame 0): Pretendard ExtraBold 98px 고정, #FFFFFF, 줄간격 1.18, x=64, max_w=840
         f_hl = load_pretendard("ExtraBold", COVER_FONT_SIZE)
         hl_step = int(round(COVER_FONT_SIZE * COVER_LINE_HEIGHT))
-        hl_lines = wrap_colored_text(draw, headline, f_hl, TEXT_MAX_W)[:3]
+        hl_lines = wrap_colored_text(draw, headline, f_hl, COVER_MAX_W)[:3]
 
-        # 대칭 바(y=1335, 높이 54 -> 상단 y=1308) 바로 위에 표지 제목 배치
+        # 대칭 바(y=1335, 높이 54 -> 상단 y=1308) 바로 위에 표지 제목 배치 (커진 만큼 시작 Y 자동 상승)
         title_bottom_target = COVER_BAR_Y - 27 - 36  # 1272px
         total_hl_h = len(hl_lines) * hl_step
         block_top = max(GRID_34_TOP_Y + 80, title_bottom_target - total_hl_h)
 
-        _draw_colored_lines(overlay, hl_lines, TEXT_LEFT_X, block_top, f_hl, line_step=hl_step, base_color=WHITE)
+        _draw_colored_lines(overlay, hl_lines, COVER_LEFT_X, block_top, f_hl, line_step=hl_step, base_color=WHITE)
         _draw_symmetry_footer(
             overlay,
             logo_path=logo_path,
