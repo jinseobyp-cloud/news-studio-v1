@@ -211,7 +211,7 @@ def _load_slide_background_with_mode(
 
     if len(resolved) == 1:
         with Image.open(resolved[0]) as src:
-            rgb = src.convert("RGB")
+            rgb = face_guard.auto_trim_borders(src.convert("RGB"))
             if not is_ending_slide:
                 sc, cw, ok = face_guard.compute_upscale_check(rgb.width, rgb.height, CARD_W, CARD_H, max_upscale=1.8, min_crop_w=600)
                 if not ok and rgb.width < 600:
@@ -219,7 +219,9 @@ def _load_slide_background_with_mode(
                         f"[화질/확대 배율 위반] 슬라이드 {slide.get('index')}번('{resolved[0].name}', {rgb.width}x{rgb.height})은 "
                         f"가로 해상도 600px 미만({rgb.width}px)으로 단독 4:5 풀블리드가 불가합니다."
                     )
-            return face_guard.render_face_aware_cover(rgb, target_w=CARD_W, target_h=CARD_H), "fullbleed", CARD_H
+            poster_hint_txt = f"{slide.get('scene_desc', '')} {slide.get('caption', '')}"
+            is_poster = any(kw in poster_hint_txt for kw in ("포스터", "타이틀", "로고"))
+            return face_guard.render_face_aware_cover(rgb, target_w=CARD_W, target_h=CARD_H, center_crop=is_poster), "fullbleed", CARD_H
 
     return _make_fallback_bg(CARD_W, CARD_H, fallback_idx), "fallback", CARD_H
 
@@ -447,10 +449,27 @@ def _format_source_summary(bible: dict, slide: dict) -> str:
     sources = bible.get("sources") or []
     if not sources:
         return ""
-    first_outlet = (sources[0].get("outlet") or "").strip()
+    reporter_pat = re.compile(
+        r"(?:선임|수석|책임|전문|객원|인턴|논설|편집|보도|취재|영상|사진)?"
+        r"(?:기자|특파원|편집인|편집장|편집국장|논설위원|대기자|리포터|에디터|PD|아나운서|앵커)"
+    )
+    clean_outlets: List[str] = []
+    for s in sources:
+        ol = (s.get("outlet") or "").strip()
+        if reporter_pat.search(ol):
+            ol = re.sub(
+                r"[가-힣A-Za-z·\s]{0,14}\s*" + reporter_pat.pattern + r"(?:\s*\([^)]*\))?",
+                "",
+                ol,
+            ).strip(" ·|-/,()")
+            if len(ol) < 2 or reporter_pat.search(ol):
+                ol = ""
+        if ol and ol not in clean_outlets:
+            clean_outlets.append(ol)
+    first_outlet = clean_outlets[0] if clean_outlets else ""
     if not first_outlet:
         return ""
-    extra = len(sources) - 1
+    extra = max(0, len(sources) - 1)
     if extra > 0:
         return f"참고: {first_outlet} 외 {extra}곳 보도"
     return f"참고: {first_outlet} 보도"

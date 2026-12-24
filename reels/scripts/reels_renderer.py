@@ -395,16 +395,78 @@ def _round_corners(img: Image.Image, radius: int) -> Image.Image:
     return rgba
 
 
+def _auto_trim_borders(
+    im: Image.Image,
+    max_trim_ratio: float = 0.45,
+    min_remain_px: int = 200,
+) -> Image.Image:
+    """원본 이미지 상·하·좌·우 가장자리의 단색 흰색/회색/검은색 여백(테두리)을 자동 제거합니다."""
+    rgb = im.convert("RGB")
+    arr = np.array(rgb, dtype=np.float32)
+    h, w = arr.shape[:2]
+    if h < min_remain_px or w < min_remain_px:
+        return rgb
+
+    def _is_border_line(line: np.ndarray) -> bool:
+        std_val = float(line.std())
+        mean_val = float(line.mean())
+        ch_means = line.mean(axis=0)
+        chroma = float(ch_means.max() - ch_means.min())
+        if mean_val >= 232.0 and std_val <= 14.0 and chroma <= 20.0:
+            return True
+        if std_val <= 6.5 and chroma <= 12.0:
+            return True
+        if mean_val <= 16.0 and std_val <= 8.0 and chroma <= 12.0:
+            return True
+        return False
+
+    top = 0
+    max_top = int(h * max_trim_ratio)
+    while top < max_top and (h - top) > min_remain_px and _is_border_line(arr[top]):
+        top += 1
+
+    bottom = h
+    max_bot = int(h * max_trim_ratio)
+    while (h - bottom) < max_bot and (bottom - top) > min_remain_px and _is_border_line(arr[bottom - 1]):
+        bottom -= 1
+
+    left = 0
+    max_left = int(w * max_trim_ratio)
+    while left < max_left and (w - left) > min_remain_px and _is_border_line(arr[top:bottom, left]):
+        left += 1
+
+    right = w
+    max_right = int(w * max_trim_ratio)
+    while (w - right) < max_right and (right - left) > min_remain_px and _is_border_line(arr[top:bottom, right - 1]):
+        right -= 1
+
+    if top > 0 or bottom < h or left > 0 or right < w:
+        return rgb.crop((left, top, right, bottom))
+    return rgb
+
+
 def _decide_cut_layout(source: Image.Image) -> Dict[str, Any]:
     """
     사진 비율 및 얼굴 위치를 분석해 레이아웃 모드를 결정합니다.
-    - 억지 액자 틀(블러 배경 + 둥근 사각형)을 배제하고, 모든 사진(세로/정방형/가로)을
-      9:16 풀화면(portrait_fullbleed) + OpenCV 얼굴 중심 보호 + 줌/패닝 모션으로 렌더링합니다.
+    - 가로 사진(sw / sh > 1.05): 9:16 억지 확대·수평 패닝을 전면 금지하고,
+      원본 전체가 한눈에 들어오는 ambient_magazine(블러 배경 + 둥근 모서리 액자)으로 배치합니다.
+    - 세로/정방형 사진(sw / sh <= 1.05): 9:16 풀화면(portrait_fullbleed) + OpenCV 얼굴 중심 보호로 배치합니다.
     """
     sw, sh = source.size
+    aspect = sw / max(1, sh)
     upscale_9x16 = max(REELS_W / max(1, sw), REELS_H / max(1, sh))
 
     faces = _detect_faces(source)
+    if aspect > 1.05:
+        return {
+            "mode": "ambient_magazine",
+            "cx_norm": 0.5,
+            "cy_norm": 0.5,
+            "upscale": round(upscale_9x16, 2),
+            "faces_count": len(faces),
+            "face_box": faces[0] if faces else None,
+        }
+
     if faces:
         fx, fy, fw, fh = faces[0]
         cx_norm = (fx + fw * 0.5) / max(1, sw)
@@ -557,10 +619,29 @@ def _build_static_overlay_for_cut(
         return overlay, True
 
     if role == "cover" or is_preroll:
-        # 표지(Cut 1 & Frame 0): Pretendard ExtraBold 98px 고정, #FFFFFF, 줄간격 1.18, x=64, max_w=840
-        f_hl = load_pretendard("ExtraBold", COVER_FONT_SIZE)
-        hl_step = int(round(COVER_FONT_SIZE * COVER_LINE_HEIGHT))
-        hl_lines = wrap_colored_text(draw, headline, f_hl, COVER_MAX_W)[:3]
+        # 표지(Cut 1 & Frame 0): 기본 98px, 3줄째에 1단어(3글자 이하)만 고립되면 88~92px로 자동 미세 조정해 2줄 완결
+        chosen_size = COVER_FONT_SIZE
+        f_hl = load_pretendard("ExtraBold", chosen_size)
+        hl_lines = wrap_colored_text(draw, headline, f_hl, COVER_MAX_W)
+        if len(hl_lines) >= 3:
+            last_plain = "".join(tok for tok, _ in hl_lines[-1]).strip()
+            last_words = len(last_plain.split())
+            logical_lines = len([ln for ln in headline.splitlines() if ln.strip()])
+            if logical_lines <= 2 or last_words <= 1 or len(last_plain) <= 3:
+                for cand_sz in (92, 90, 88):
+                    cand_f = load_pretendard("ExtraBold", cand_sz)
+                    cand_lines = wrap_colored_text(draw, headline, cand_f, COVER_MAX_W)
+                    if len(cand_lines) <= 2:
+                        chosen_size = cand_sz
+                        f_hl = cand_f
+                        hl_lines = cand_lines
+                        break
+                    # 2줄까지 못 줄여도 가장 마지막으로 88px 적용 준비
+                    chosen_size = cand_sz
+                    f_hl = cand_f
+                    hl_lines = cand_lines
+        hl_lines = hl_lines[:3]
+        hl_step = int(round(chosen_size * COVER_LINE_HEIGHT))
 
         # 대칭 바(y=1335, 높이 54 -> 상단 y=1308) 바로 위에 표지 제목 배치 (커진 만큼 시작 Y 자동 상승)
         title_bottom_target = COVER_BAR_Y - 27 - 36  # 1272px
@@ -690,12 +771,14 @@ def _render_ending_frame(cut: Dict[str, Any], profile: Dict[str, str], source_im
     hy = rect_y + (rect_h - (hb[3] - hb[1])) / 2 - hb[1]
     _draw_shadow_text(canvas, (hx, hy), brand_txt, f_badge, (255, 255, 255, 255), shadow_blur=4, shadow_alpha=120)
 
-    # 댓글 유도 질문 1줄 (이모지 제거 후 안전구역 y <= 1380, x <= 900 안)
+    # 댓글 유도 질문 (이모지 제거 후 최대 3줄, 줄간격 1.45, 안전구역 y <= 1350, x <= 900 안)
     question = _strip_emojis(str(cut.get("headline") or ""))
     if question:
         f_q = load_pretendard("SemiBold", 36)
-        q_lines = wrap_colored_text(draw, question, f_q, TEXT_MAX_W)[:2]
-        _draw_colored_lines(canvas, q_lines, TEXT_LEFT_X, 940, f_q, line_gap=10, center_in_w=TEXT_MAX_W)
+        q_lines = wrap_colored_text(draw, question, f_q, TEXT_MAX_W)[:3]
+        q_step = round(36 * 1.45)
+        q_start_y = min(940, 1350 - len(q_lines) * q_step)
+        _draw_colored_lines(canvas, q_lines, TEXT_LEFT_X, q_start_y, f_q, line_step=q_step, center_in_w=TEXT_MAX_W)
 
     return canvas.convert("RGB")
 
@@ -785,36 +868,37 @@ def _render_cut_frame(
         base.alpha_composite(overlay)
         return base.convert("RGB")
 
-    # ambient_magazine: 블러 배경 + 둥근 모서리 매거진 프레임 + 4종 ease_out 모션
+    # ambient_magazine: 가로 사진 전용 — 블러 배경 + 둥근 모서리(radius 24px) 매거진 프레임 + 미세 줌인(1.00 -> 1.04)만 허용
     canvas = (ambient_bg.copy() if ambient_bg is not None else _make_ambient_blur_bg(source)).convert("RGBA")
 
-    max_frame_w = 940
+    max_frame_w = 960
     max_frame_h = 640
     fit_scale = min(max_frame_w / max(1, sw), max_frame_h / max(1, sh))
     fw = max(320, int(round(sw * fit_scale)))
     fh = max(240, int(round(sh * fit_scale)))
 
-    cur_cx, cur_cy, zoom = _compute_motion_params(
-        motion_type, cx, cy, progress, sw, sh, fw, fh, face_box
-    )
-    inner = _affine_zoom_crop(source, fw, fh, cur_cx, cur_cy, zoom)
-    rounded = _round_corners(inner, radius=26)
+    t = max(0.0, min(1.0, progress))
+    eased = 1.0 - (1.0 - t) ** 2
+    subtle_zoom = 1.00 + 0.04 * eased
+    inner = _affine_zoom_crop(source, fw, fh, 0.5, 0.5, subtle_zoom)
+    rounded = _round_corners(inner, radius=24)
 
     fx = (REELS_W - fw) // 2
-    fy = 320 if role == "body" else 290
-    if fy + fh > 980:
-        fy = max(SAFE_TOP_Y + 60, 980 - fh)
+    # 화면 중앙 상단(y: 260 ~ 920px)에 배치하여 하단 자막과 겹치지 않게 보호
+    fy = 260 + max(0, (660 - fh) // 2)
+    if fy + fh > 920:
+        fy = max(260, 920 - fh)
 
     # 은은한 드롭 섀도우
     shadow = Image.new("RGBA", (fw + 36, fh + 36), (0, 0, 0, 0))
     sd = ImageDraw.Draw(shadow)
-    sd.rounded_rectangle([18, 18, fw + 18, fh + 18], radius=26, fill=(0, 0, 0, 145))
+    sd.rounded_rectangle([18, 18, fw + 18, fh + 18], radius=24, fill=(0, 0, 0, 145))
     shadow = shadow.filter(ImageFilter.GaussianBlur(radius=14))
     canvas.alpha_composite(shadow, (fx - 18, fy - 10))
 
     canvas.alpha_composite(rounded, (fx, fy))
     bd = ImageDraw.Draw(canvas)
-    bd.rounded_rectangle([fx, fy, fx + fw, fy + fh], radius=26, outline=(255, 255, 255, 75), width=2)
+    bd.rounded_rectangle([fx, fy, fx + fw, fy + fh], radius=24, outline=(255, 255, 255, 75), width=2)
 
     if apply_scrim:
         _apply_bottom_scrim(canvas, y_start=int(REELS_H * 0.42), y_end=REELS_H, max_alpha=245)
@@ -851,6 +935,137 @@ def save_debug_safezone_grid(sample_frame: Image.Image, out_path: Path) -> None:
     draw.text((SAFE_RIGHT_X - 240, 680), f"RIGHT UI LIMIT x={SAFE_RIGHT_X}px", font=f_lbl, fill=(255, 215, 120, 255))
 
     canvas.convert("RGB").save(out_path, format="JPEG", quality=90)
+
+
+def render_reels_cover(
+    reels_bible: Dict[str, Any],
+    out_dir: Path,
+) -> Path:
+    """
+    릴스 전용 커버 이미지(reels_cover.jpg, 1080x1920)를 추가 AI 호출 없이 즉시 렌더링합니다.
+    - 배경: 빈 여백/흐린 띠 없는 1080x1920 Full-bleed (얼굴 중앙 상단~중단 구도)
+    - 텍스트·그라데이션·푸터: 세로 중앙 4:5 영역(Y: 285~1635px) 안쪽에 배치해
+      인스타 메인 피드(4:5/3:4)와 릴스 탭(9:16) 모두에서 캐러셀 표지와 동일 정렬·안전구역 유지
+    - 폰트: 캐러셀 표지와 동일한 98px 고정 + 최대 3줄 줄바꿈 + 그라데이션 자동 확장
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cover_path = out_dir / "reels_cover.jpg"
+
+    cuts = reels_bible.get("cuts") or []
+    if not cuts:
+        raise ValueError("reels_cover.jpg 생성을 위한 컷(cuts)이 비어 있습니다.")
+    first_cut = cuts[0]
+    img_path = Path(str(first_cut.get("image_path") or ""))
+    if not img_path.exists():
+        raise FileNotFoundError(f"표지 이미지를 찾을 수 없습니다: {img_path}")
+
+    profile = reels_bible.get("profile") or {}
+    brand_label = str(profile.get("brand_label") or reels_bible.get("brand_label") or "news_studio")
+    cat_label = str(reels_bible.get("category") or "news")
+    logo_path = Path(str(profile.get("channel_logo_path") or ""))
+    if not logo_path.exists():
+        for cand_logo in (
+            SKILL_DIR.parent / "local_profile" / "channel_logo.png",
+            SKILL_DIR.parent / "local_profile.example" / "channel_logo.png",
+            DEFAULT_CAROUSEL_ROOT / "assets" / "channel_logo.png",
+        ):
+            if cand_logo.exists():
+                logo_path = cand_logo
+                break
+
+    src = _auto_trim_borders(Image.open(img_path).convert("RGB"))
+    sw, sh = src.size
+
+    # 1080x1920 Full-bleed 크롭 (얼굴이 잘리지 않도록 중앙 상단~중단 구도)
+    target_ratio = REELS_W / float(REELS_H)
+    src_ratio = sw / float(max(1, sh))
+    faces = _detect_faces(src)
+    if faces:
+        fx, fy, fw, fh = max(faces, key=lambda b: b[2] * b[3])
+        fcx = fx + fw * 0.5
+        fcy = fy + fh * 0.5
+    else:
+        fcx = sw * 0.5
+        fcy = sh * 0.35
+
+    if src_ratio > target_ratio:
+        crop_h = sh
+        crop_w = min(sw, max(1, int(round(crop_h * target_ratio))))
+        x0 = int(round(fcx - crop_w * 0.5))
+        x0 = max(0, min(sw - crop_w, x0))
+        y0 = 0
+    else:
+        crop_w = sw
+        crop_h = min(sh, max(1, int(round(crop_w / target_ratio))))
+        # 얼굴 중심이 화면 상단~중단(약 35% 지점)에 오도록 배치
+        y0 = int(round(fcy - crop_h * 0.35))
+        y0 = max(0, min(sh - crop_h, y0))
+        x0 = 0
+
+    bg = src.crop((x0, y0, x0 + crop_w, y0 + crop_h)).resize((REELS_W, REELS_H), Image.Resampling.LANCZOS).convert("RGBA")
+
+    # 세로 중앙 4:5 영역 (Y: 285 ~ 1635px, 높이 1350px)
+    FEED_TOP_Y = (REELS_H - 1350) // 2  # 285
+    FEED_H = 1350
+    FEED_BOTTOM_Y = FEED_TOP_Y + FEED_H  # 1635
+
+    # 표지 제목: 캐러셀과 동일 98px 고정 + 최대 3줄 줄바꿈
+    headline = _strip_emojis(str(first_cut.get("headline") or reels_bible.get("title") or ""))
+    measure_draw = ImageDraw.Draw(bg)
+    f_hl = load_pretendard("ExtraBold", COVER_FONT_SIZE)
+    hl_lines = wrap_colored_text(measure_draw, headline, f_hl, COVER_MAX_W)[:3]
+    hl_step = int(round(COVER_FONT_SIZE * COVER_LINE_HEIGHT))
+    title_block_h = len(hl_lines) * hl_step - (hl_step - f_hl.size)
+
+    # 캐러셀 표지(footer_y=1265, title_bottom=1170)와 4:5 크롭 기준 1:1 동일 Y위치
+    footer_y = FEED_TOP_Y + 1265   # 1550px (1635px 안쪽)
+    title_bottom = FEED_TOP_Y + 1170  # 1455px
+    title_top = max(FEED_TOP_Y + 80, title_bottom - title_block_h)
+
+    # 3줄 이상 시 하단 그라데이션 자동 확장 (4:5 영역 내 + 1920px 하단까지 자연스럽게 연결)
+    if len(hl_lines) >= 3:
+        desired_start_y = title_top - 240
+        grad_start_y = min(FEED_TOP_Y + int(FEED_H * 0.58), max(FEED_TOP_Y + int(FEED_H * 0.38), desired_start_y))
+        grad_max_alpha = 230
+    else:
+        grad_start_y = FEED_TOP_Y + int(FEED_H * 0.55)  # 1027px
+        grad_max_alpha = 225
+
+    _apply_bottom_gradient_cover(bg, y_start=grad_start_y, y_full=FEED_BOTTOM_Y, max_alpha=grad_max_alpha)
+
+    # 제목 렌더링 (좌측 x=64px, max_w=840px)
+    _draw_colored_lines(bg, hl_lines, COVER_LEFT_X, title_top, f_hl, line_step=hl_step, base_color=WHITE)
+
+    # 하단 대칭 브랜드 바 (4:5 영역 안쪽 footer_y=1550px)
+    _draw_symmetry_footer(
+        bg,
+        logo_path=logo_path,
+        left_label=brand_label,
+        right_label=cat_label,
+        center_y=footer_y,
+        left_x=COVER_LEFT_X,
+        right_x=REELS_W - COVER_LEFT_X,
+    )
+
+    bg.convert("RGB").save(str(cover_path), format="JPEG", quality=95, subsampling=0)
+    return cover_path
+
+
+def _apply_bottom_gradient_cover(canvas: Image.Image, y_start: int, y_full: int, max_alpha: int = 225) -> None:
+    """y_start부터 y_full(4:5 하단 1635px)까지 부드럽게 어두워지고, 그 아래(1920px)까지 max_alpha로 이어지는 커버 전용 스크림."""
+    h = canvas.height - y_start
+    if h <= 0:
+        return
+    ramp_h = max(1, y_full - y_start)
+    grad = Image.new("L", (1, h), 0)
+    gpx = grad.load()
+    for yy in range(h):
+        t = min(1.0, yy / float(ramp_h))
+        gpx[0, yy] = int(max_alpha * (t ** 1.35))
+    alpha_mask = grad.resize((canvas.width, h))
+    dark_layer = Image.new("RGBA", (canvas.width, h), (10, 10, 14, 255))
+    dark_layer.putalpha(alpha_mask)
+    canvas.alpha_composite(dark_layer, (0, y_start))
 
 
 def render_reels_video(
@@ -932,7 +1147,7 @@ def render_reels_video(
             # 1) 0.00초 커버 프리롤 (frame0_flash)
             if preroll_frames > 0:
                 first_meta = cut_meta[0]
-                first_src = Image.open(first_meta["img_path"]).convert("RGB")
+                first_src = _auto_trim_borders(Image.open(first_meta["img_path"]).convert("RGB"))
                 first_layout = _decide_cut_layout(first_src)
                 first_amb = _make_ambient_blur_bg(first_src) if first_layout["mode"] == "ambient_magazine" else None
                 preroll_overlay, preroll_has_scrim = _build_static_overlay_for_cut(first_meta["cut"], profile, is_preroll=True)
@@ -948,7 +1163,7 @@ def render_reels_video(
                 cut = meta["cut"]
                 role = meta["role"]
                 n_fr = meta["n_frames"]
-                src = Image.open(meta["img_path"]).convert("RGB")
+                src = _auto_trim_borders(Image.open(meta["img_path"]).convert("RGB"))
 
                 if role == "ending":
                     cut_layouts.append("ending_silhouette")
@@ -985,9 +1200,11 @@ def render_reels_video(
     if sample_debug_frame is None:
         sample_debug_frame = Image.new("RGB", (REELS_W, REELS_H), (20, 22, 28))
     save_debug_safezone_grid(sample_debug_frame, debug_grid)
+    reels_cover_path = render_reels_cover(reels_bible, out_dir)
 
     return {
         "final_reels_mp4": str(final_mp4),
+        "reels_cover_jpg": str(reels_cover_path),
         "debug_safezone_grid_jpg": str(debug_grid),
         "total_frames": total_frames,
         "duration_sec": round(total_dur, 2),

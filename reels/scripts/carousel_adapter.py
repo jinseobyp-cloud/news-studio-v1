@@ -177,6 +177,27 @@ def _shorten_for_reels(text: str, max_chars: int = 58) -> str:
     return " ".join(picked) if picked else joined[:max_chars]
 
 
+def _shorten_ending_cta(text: str, max_chars: int = 38) -> str:
+    """엔딩 댓글 유도 질문을 2.5초 안에 읽히는 35~38자 이내 완결 문장으로 간결화합니다."""
+    txt = " ".join(ln.strip() for ln in _clean_text(text).splitlines() if ln.strip())
+    if not txt:
+        return "이번 소식, 여러분은 어떻게 보시나요?"
+    if len(txt) <= max_chars:
+        return txt
+    sentences = [s.strip() for s in re.split(r"(?<=[.?!])\s+", txt) if s.strip()]
+    for s in reversed(sentences):
+        if "?" in s and 12 <= len(s) <= max_chars:
+            return s
+    for s in reversed(sentences):
+        if 12 <= len(s) <= max_chars:
+            return s
+    if "," in txt:
+        tail = txt.rsplit(",", 1)[-1].strip()
+        if 12 <= len(tail) <= max_chars:
+            return tail
+    return "이번 소식, 여러분은 어떻게 보시나요?"
+
+
 def _make_curiosity_headline(title: str, cover_headline: str) -> str:
     """7s_loop_hook용 2줄 호기심 헤드라인 생성."""
     base = _clean_text(cover_headline) or _clean_text(title)
@@ -245,14 +266,14 @@ def _build_photo_pool(
     pool: List[Dict[str, str]] = []
     seen_paths: Set[str] = set()
 
-    def _add_candidate(raw_p: str, outlet: str = "", orig_name: str = "", text: str = "", is_cover: bool = False) -> None:
+    def _add_candidate(raw_p: str, outlet: str = "", orig_name: str = "", text: str = "", is_cover: bool = False, from_bible: bool = False) -> None:
         p = _resolve_existing_image(raw_p, base_dir)
         if not p:
             return
         k = str(p).lower()
         if k in seen_paths:
             return
-        if not _is_allowed_protagonist_photo(k):
+        if not from_bible and not _is_allowed_protagonist_photo(k):
             return
         seen_paths.add(k)
         m = meta_by_path.get(k, {})
@@ -285,6 +306,7 @@ def _build_photo_pool(
                 orig_name=str(s.get("original_filename") or "").strip(),
                 text=str(s.get("headline") or s.get("subtext") or ""),
                 is_cover=(s.get("index") == 1),
+                from_bible=True,
             )
 
     # 2) photo_manifest approved 보충
@@ -298,8 +320,8 @@ def _build_photo_pool(
                 is_cover=False,
             )
 
-    # 3) raw_sources sources 보충
-    if raw_sources and isinstance(raw_sources.get("sources"), list):
+    # 3) raw_sources sources 보충 (news_bible/photo_manifest에서 검수 통과 사진이 0장일 때만 최후 폴백)
+    if not pool and raw_sources and isinstance(raw_sources.get("sources"), list):
         for src in raw_sources["sources"]:
             _add_candidate(
                 str(src.get("local_photo_path") or ""),
@@ -323,18 +345,31 @@ def _pick_unique_photos(
     used_filenames: Set[str] = set()
     used_groups: Set[str] = set()
 
+    _GENERIC_FILENAMES = {
+        "download.jsp", "download.php", "download.asp", "download",
+        "image.jsp", "image.php", "view.jsp", "getimage", "img", "photo",
+    }
+
     for item in pool:
         p_key = item["image_path"].lower()
-        fn_key = item["original_filename"].lower()
+        raw_fn = item["original_filename"].lower().strip()
+        # 네이트 판 등 동적 다운로드 엔드포인트(download.jsp 등)는 파일명 중복 체크에서 제외
+        is_generic_fn = (
+            not raw_fn
+            or raw_fn in _GENERIC_FILENAMES
+            or raw_fn.endswith((".jsp", ".php", ".asp", ".aspx", ".do"))
+        )
+        fn_key = "" if is_generic_fn else raw_fn
         dg = dup_group_by_path.get(p_key, "")
 
-        if p_key in used_paths or fn_key in used_filenames:
+        if p_key in used_paths or (fn_key and fn_key in used_filenames):
             continue
         if dg and dg in used_groups:
             continue
 
         used_paths.add(p_key)
-        used_filenames.add(fn_key)
+        if fn_key:
+            used_filenames.add(fn_key)
         if dg:
             used_groups.add(dg)
         chosen.append(item)
@@ -380,6 +415,7 @@ def convert_carousel_to_reels(
         raise RuntimeError(f"사용 가능한 로컬 보도사진이 없습니다: {work_dir}")
 
     # 슬라이드 (소제목, 핵심 본문) 목록 (커버 제외)
+    # 단일 주제 필터링 & 억지 분량 늘리기 금지: 캐러셀 본문 슬라이드가 짧으면 릴스도 핵심 컷 위주로 짧고 깔끔하게 끝낸다.
     body_items: List[Tuple[str, str]] = []
     for s in slides:
         if s.get("index") == 1 or s.get("is_ending"):
@@ -440,9 +476,7 @@ def convert_carousel_to_reels(
             })
 
         # 엔딩 컷 (2.5초, 표지 사진 45% 반투명 실루엣 배경)
-        pinned_q = _clean_text(str(bible.get("pinned_comment") or ""))
-        if not pinned_q:
-            pinned_q = "여러분은 이번 소식 어떻게 보시나요? 댓글로 의견을 남겨주세요!"
+        pinned_q = _shorten_ending_cta(str(bible.get("pinned_comment") or ""), max_chars=38)
         cuts.append({
             "cut_index": len(cuts) + 1,
             "role": "ending",

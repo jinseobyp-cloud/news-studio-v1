@@ -29,6 +29,17 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(SKILL_DIR / ".env")
 
 
+def _fast_flash_kwargs(model_name: str) -> dict:
+    if "lite" in model_name:
+        return {}
+    from google.genai import types
+    return {
+        "config": types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
+        )
+    }
+
+
 def _get_gemini_client():
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key or api_key == "여기에_키_입력":
@@ -123,9 +134,9 @@ def _extract_protagonists_and_supporting(client, topic: str, summary_facts: str)
 
 JSON만 출력:
 {{"main_protagonists": ["이름1"], "supporting_people": ["이름2"], "article_type": "person_issue"}}"""
-    for model_name in ("gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash"):
+    for model_name in ("gemini-3.5-flash-lite", "gemini-3.5-flash"):
         try:
-            resp = client.models.generate_content(model=model_name, contents=prompt)
+            resp = client.models.generate_content(model=model_name, contents=prompt, **_fast_flash_kwargs(model_name))
             parsed = _extract_json_block(resp.text or "")
             mains = [str(x).strip() for x in (parsed.get("main_protagonists") or []) if str(x).strip()]
             sups = [str(x).strip() for x in (parsed.get("supporting_people") or []) if str(x).strip()]
@@ -377,8 +388,9 @@ def _audit_single_image_with_gemini(
 
 [판정 기준 — 엄격 적용]
 1. is_relevant (boolean):
-   - 이 사진이 위 기사의 핵심 주제 및 주인공과 실제로 직접 관련된 보도사진/스틸컷인가?
-   - 다른 연예인 사진, 마스크팩/화장품 셀카, 관련기사 썸네일, 배너 광고, 기사와 무관한 인물 사진이면 무조건 false.
+   - 이 사진이 위 기사의 핵심 주제·작품 및 주인공과 실제로 직접 관련된 공식 보도사진/스틸컷/포스터인가?
+   - **영화·드라마·공연·음반 등 작품 흥행·개봉·화제성 기사**라면 해당 작품의 공식 스틸컷, 공식 포스터, 해당 작품의 공식 제작발표회·프리미어·행사 보도사진은 모두 `is_relevant: true`로 정상 허용하세요.
+   - 다른 연예인/다른 작품 사진, 마스크팩/화장품 셀카, 관련기사 썸네일, 배너 광고, 기사와 무관한 인물 사진이면 무조건 false.
 2. is_collage (boolean):
    - 언론사가 여러 장면을 검은 띠·흰 선·경계선으로 이어 붙여 한 파일로 만든 2단/3단 합성이미지 또는 분할 캡처인가?
    - 여러 컷이 한 이미지 안에 붙어 있으면 무조건 true (단일 장면이면 false).
@@ -402,7 +414,13 @@ def _audit_single_image_with_gemini(
    - 4~7점: 기사와 관련된 일반 인물/근황 사진
    - 1~3점: 무관하거나 사건 가치가 없는 사진
 8. has_bottom_text (boolean):
-   - 사진의 하단 35% 영역(우리 카드뉴스 제목·본문이 들어갈 자리)에 인스타 스토리 원문 글씨, 방송 자막, 큰 워터마크 텍스트가 박혀 있으면 무조건 true (깨끗하면 false).
+   - 사진의 하단 35% 영역(우리 카드뉴스 제목·본문이 들어갈 자리)에 인스타 스토리 원문 글씨, 방송 자막, 영상 자막, 큰 워터마크 텍스트가 박혀 있으면 무조건 true (깨끗하면 false).
+8-1. has_watermark_or_video_ui (boolean):
+   - 유튜버 로고/캐릭터 워터마크(예: '무비띵크' 등 캐릭터/채널 로고), 좌상단·우상단 등 모서리에 잘린 영상 로고/배지, 하단 영상 자막, 유튜브 플레이어 UI, 블로그 워터마크가 이미지 어디에든 포함되어 있으면 무조건 true.
+   - 영화·연예 기사의 경우 반드시 공식 언론사 보도사진이나 공식 스틸컷·공식 포스터만 통과시키세요. 유튜버 리뷰/블로그 캡처 이미지로 보이면 무조건 true.
+8-2. is_out_of_focus_or_silhouette (boolean):
+   - 화면 대부분이 초점 나간(아웃포커싱·모션 블러) 흐릿한 컷이거나, 역광·어둠 등으로 인물의 얼굴 이목구비를 알아볼 수 없는 실루엣 컷이면 무조건 true.
+   - 단, 배경만 흐리고 전경 주인공의 얼굴·눈이나 핵심 피사체가 또렷한 정상 스틸컷은 false.
 9. duplicate_group (string):
    - 시각적으로 같은 영상 장면/구도를 나타내는 짧은 영문 snake_case 키. 같은 의상·같은 배경의 연속 프레임도 동일 그룹으로 작성.
    - 다른 사진과 겹치지 않는 고유 장면이면 "unique_<특징>" 형태로 작성.
@@ -425,6 +443,8 @@ def _audit_single_image_with_gemini(
   "is_archive_mismatch": false,
   "featured_people": ["이서진"],
   "has_bottom_text": false,
+  "has_watermark_or_video_ui": false,
+  "is_out_of_focus_or_silhouette": false,
   "scene_desc": "...",
   "cover_score": 8,
   "evidence_score": 9,
@@ -434,10 +454,10 @@ def _audit_single_image_with_gemini(
   "rejection_reason": ""
 }}"""
 
-    models = ("gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash")
+    models = ("gemini-3.5-flash-lite", "gemini-3.5-flash")
     last_err = None
     for model_name in models:
-        for wait_s in (0, 2):
+        for wait_s in (0, 1):
             if wait_s:
                 time.sleep(wait_s)
             try:
@@ -447,12 +467,15 @@ def _audit_single_image_with_gemini(
                         types.Part.from_bytes(data=img_bytes, mime_type=mime),
                         prompt,
                     ],
+                    **_fast_flash_kwargs(model_name),
                 )
                 parsed = _extract_json_block(resp.text or "")
                 cov_elig = bool(parsed.get("cover_eligible", True))
                 head_down = bool(parsed.get("is_head_down_or_crown", False))
+                has_wm_ui = bool(parsed.get("has_watermark_or_video_ui", False))
+                bad_focus_sil = bool(parsed.get("is_out_of_focus_or_silhouette", False))
                 cov_sc = int(parsed.get("cover_score") or 1)
-                if not cov_elig or head_down:
+                if not cov_elig or head_down or has_wm_ui or bad_focus_sil:
                     cov_elig = False
                     cov_sc = min(3, cov_sc)
                 gaze_raw = str(parsed.get("gaze_direction") or "front").strip().lower()
@@ -467,6 +490,8 @@ def _audit_single_image_with_gemini(
                     "is_archive_mismatch": bool(parsed.get("is_archive_mismatch", False)),
                     "featured_people": [str(x).strip() for x in (parsed.get("featured_people") or []) if str(x).strip()],
                     "has_bottom_text": bool(parsed.get("has_bottom_text", False)),
+                    "has_watermark_or_video_ui": has_wm_ui,
+                    "is_out_of_focus_or_silhouette": bad_focus_sil,
                     "scene_desc": str(parsed.get("scene_desc") or "").strip(),
                     "cover_score": cov_sc,
                     "evidence_score": int(parsed.get("evidence_score") or 5),
@@ -507,7 +532,7 @@ def _verify_same_person_as_anchor(
 JSON으로만 응답하세요:
 {{"same_person_as_anchor": true, "anchor_confidence": 9, "reason": "이유 1줄"}}"""
 
-    for model_name in ("gemini-2.5-flash", "gemini-3.1-flash-lite"):
+    for model_name in ("gemini-3.5-flash-lite", "gemini-3.5-flash"):
         try:
             resp = client.models.generate_content(
                 model=model_name,
@@ -516,6 +541,7 @@ JSON으로만 응답하세요:
                     types.Part.from_bytes(data=c_bytes, mime_type=_mime(candidate_path)),
                     prompt,
                 ],
+                **_fast_flash_kwargs(model_name),
             )
             parsed = _extract_json_block(resp.text or "")
             same = bool(parsed.get("same_person_as_anchor", False))
@@ -750,11 +776,12 @@ JSON으로만 출력하세요:
   ]
 }}"""
         verdicts_by_idx = {}
-        for m_name in ("gemini-2.5-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite"):
+        for m_name in ("gemini-3.5-flash-lite", "gemini-3.5-flash"):
             try:
                 resp = client.models.generate_content(
                     model=m_name,
                     contents=[types.Part.from_bytes(data=sheet_bytes, mime_type="image/jpeg"), prompt],
+                    **_fast_flash_kwargs(m_name),
                 )
                 parsed = _extract_json_block(resp.text or "")
                 for row in (parsed.get("results") or []):
@@ -890,11 +917,12 @@ JSON으로만 출력하세요:
   ]
 }}"""
         verdicts_by_idx = {}
-        for m_name in ("gemini-2.5-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite"):
+        for m_name in ("gemini-3.5-flash-lite", "gemini-3.5-flash"):
             try:
                 resp = client.models.generate_content(
                     model=m_name,
                     contents=[types.Part.from_bytes(data=sheet_bytes, mime_type="image/jpeg"), prompt],
+                    **_fast_flash_kwargs(m_name),
                 )
                 parsed = _extract_json_block(resp.text or "")
                 for row in (parsed.get("results") or []):
@@ -957,7 +985,12 @@ JSON으로만 출력하세요:
     return kept
 
 
-def audit_photos(raw_path: Path, out_path: Path | None = None) -> dict:
+def audit_photos(
+    raw_path: Path,
+    out_path: Path | None = None,
+    target_photos: int = 6,
+    existing_manifest: Path | None = None,
+) -> dict:
     raw = json.loads(raw_path.read_text(encoding="utf-8"))
     work_dir = raw_path.parent
     temp_dir = work_dir / "temp_press_photos"
@@ -1006,14 +1039,54 @@ def audit_photos(raw_path: Path, out_path: Path | None = None) -> dict:
             supporting_people.append(op)
     print(f"  [인물/유형 잠금] 유형={article_type} | 진짜 주인공: {main_protagonists or ['(미지정)']} | 게스트/조연·타인: {supporting_people or ['(없음)']}")
 
+    # 기존 감별 결과 누적 로드 (추가 기사 탐색 시 기존 합격 사진 재활용)
+    existing_approved: List[dict] = []
+    existing_rejected: List[dict] = []
+    already_audited_paths: set = set()
+    already_audited_urls: set = set()
+    already_audited_names: set = set()
+    manifest_src = existing_manifest if (existing_manifest and existing_manifest.exists()) else None
+    if manifest_src is not None:
+        try:
+            prev_m = json.loads(manifest_src.read_text(encoding="utf-8"))
+            for it in (prev_m.get("approved") or []):
+                lp = str(it.get("local_photo_path") or "")
+                if lp and Path(lp).exists():
+                    existing_approved.append(dict(it))
+                    already_audited_paths.add(str(Path(lp).resolve()))
+                    if it.get("image_url"):
+                        already_audited_urls.add(str(it["image_url"]))
+                    if it.get("original_filename"):
+                        already_audited_names.add(str(it["original_filename"]))
+                    if it.get("split_from"):
+                        already_audited_names.add(str(it["split_from"]))
+            for rj in (prev_m.get("rejected") or []):
+                existing_rejected.append(dict(rj))
+                if rj.get("original_filename"):
+                    already_audited_names.add(str(rj["original_filename"]))
+            if existing_approved:
+                print(f"  [누적 감별] 기존 합격 사진 {len(existing_approved)}장 유지 -> 부족분({max(0, target_photos - len(existing_approved))}장)만 추가 감별")
+        except Exception:
+            pass
+
     # 1단계: OpenCV 경계선 검출로 다단 합성이미지 자동 분리
     expanded_candidates: List[dict] = []
-    rejected_records: List[dict] = list(pre_rejected_records)
+    rejected_records: List[dict] = list(existing_rejected)
+    seen_rej_keys = {(r.get("original_filename", ""), r.get("reason", "")) for r in rejected_records}
+    for pr in pre_rejected_records:
+        k = (pr.get("original_filename", ""), pr.get("reason", ""))
+        if k not in seen_rej_keys:
+            rejected_records.append(pr)
+            seen_rej_keys.add(k)
 
     print(f"  [감별 1/3] 후보 사진 {len(press_photos)}장 합성 여부 검사 및 분리 중...")
     for item in press_photos:
         p = Path(str(item.get("local_photo_path") or ""))
         if not p.exists():
+            continue
+        p_res = str(p.resolve())
+        img_u = str(item.get("image_url") or "")
+        if p_res in already_audited_paths or (img_u and img_u in already_audited_urls) or p.name in already_audited_names:
             continue
         split_cuts = _detect_and_split_collage(p, temp_dir)
         if split_cuts:
@@ -1039,10 +1112,16 @@ def audit_photos(raw_path: Path, out_path: Path | None = None) -> dict:
         else:
             expanded_candidates.append(dict(item))
 
-    # 2단계: Gemini Vision API로 1장씩 판독
-    print(f"  [감별 2/3] Gemini Vision으로 총 {len(expanded_candidates)}장 정밀 판독 중...")
-    passed_pool: List[dict] = []
+    # 2단계: Gemini Vision API로 1장씩 판독 (목표 장수 달성 시 Early Stop)
+    passed_pool: List[dict] = list(existing_approved)
+    if target_photos > 0 and len(passed_pool) >= target_photos:
+        print(f"  [Early Stop] 기존 합격 사진 {len(passed_pool)}/{target_photos}장 확보 완료 -> 추가 감별 생략")
+    else:
+        print(f"  [감별 2/3] Gemini Vision으로 신규 후보 {len(expanded_candidates)}장 정밀 판독 중 (목표={target_photos}장)...")
     for idx, item in enumerate(expanded_candidates, 1):
+        if target_photos > 0 and len(passed_pool) >= target_photos:
+            print(f"  [Early Stop] 목표 합격 사진 {len(passed_pool)}/{target_photos}장 달성 -> 남은 후보 감별 즉시 중단")
+            break
         p = Path(str(item.get("local_photo_path") or ""))
         if not p.exists():
             continue
@@ -1061,6 +1140,32 @@ def audit_photos(raw_path: Path, out_path: Path | None = None) -> dict:
                 "scene_desc": verdict["scene_desc"],
             })
             print(f"    -> [탈락] {p.name} | 무관함: {reason} ({verdict['scene_desc']})")
+            continue
+
+        if verdict.get("has_watermark_or_video_ui"):
+            q_path = _quarantine_photo(p, rejected_dir)
+            reason = verdict["rejection_reason"] or "유튜브·블로그 워터마크/잘린 로고/영상 자막 캡처 차단"
+            rejected_records.append({
+                "original_filename": p.name,
+                "outlet": item.get("outlet", ""),
+                "reason": reason,
+                "quarantine_path": q_path,
+                "scene_desc": verdict["scene_desc"],
+            })
+            print(f"    -> [워터마크/영상캡처 탈락] {p.name} | {reason} ({verdict['scene_desc']})")
+            continue
+
+        if verdict.get("is_out_of_focus_or_silhouette"):
+            q_path = _quarantine_photo(p, rejected_dir)
+            reason = verdict["rejection_reason"] or "화면 아웃포커싱·초점 불량 또는 얼굴 식별 불가 역광 실루엣 컷"
+            rejected_records.append({
+                "original_filename": p.name,
+                "outlet": item.get("outlet", ""),
+                "reason": reason,
+                "quarantine_path": q_path,
+                "scene_desc": verdict["scene_desc"],
+            })
+            print(f"    -> [초점불량/실루엣 탈락] {p.name} | {reason} ({verdict['scene_desc']})")
             continue
 
         if verdict.get("is_head_down_or_crown"):
@@ -1104,7 +1209,14 @@ def audit_photos(raw_path: Path, out_path: Path | None = None) -> dict:
                 print(f"    -> [2분할 분리] {p.name} => 단일 컷 {len(split2_cuts)}장 재판독")
                 for cut_p in split2_cuts:
                     sub_v = _audit_single_image_with_gemini(client, cut_p, topic, summary_facts, article_type=article_type)
-                    if sub_v["is_relevant"] and not sub_v["is_collage"] and not sub_v.get("is_head_down_or_crown") and int(sub_v.get("identity_confidence", 8)) >= 8:
+                    if (
+                        sub_v["is_relevant"]
+                        and not sub_v["is_collage"]
+                        and not sub_v.get("has_watermark_or_video_ui")
+                        and not sub_v.get("is_out_of_focus_or_silhouette")
+                        and not sub_v.get("is_head_down_or_crown")
+                        and int(sub_v.get("identity_confidence", 8)) >= 8
+                    ):
                         with Image.open(cut_p) as im:
                             cw, ch = im.size
                         up_m = _compute_upscale_metrics(cw, ch)
@@ -1129,6 +1241,8 @@ def audit_photos(raw_path: Path, out_path: Path | None = None) -> dict:
                         sub_item["split_from"] = p.name
                         passed_pool.append(sub_item)
                         print(f"      -> [분리 통과] {cut_p.name} | {cw}x{ch} | 표지={sub_v['cover_score']} | 물증={sub_v['evidence_score']} | {sub_v['scene_desc']}")
+                        if target_photos > 0 and len(passed_pool) >= target_photos:
+                            break
                     else:
                         sq_path = _quarantine_photo(cut_p, rejected_dir)
                         rejected_records.append({
@@ -1154,6 +1268,9 @@ def audit_photos(raw_path: Path, out_path: Path | None = None) -> dict:
         passed_pool.append(item_out)
         bt_flag = " | 하단글씨O" if verdict["has_bottom_text"] else ""
         print(f"    -> [판독] {p.name} | 표지={verdict['cover_score']} | 물증={verdict['evidence_score']}{bt_flag} | 그룹={verdict['duplicate_group']} | {verdict['scene_desc']}")
+        if target_photos > 0 and len(passed_pool) >= target_photos:
+            print(f"  [Early Stop] 목표 합격 사진 {len(passed_pool)}/{target_photos}장 달성 -> 남은 후보 감별 즉시 중단")
+            break
 
     # 2.5단계: 주인공 기준 사진(Anchor Photo) 확정 + 비교 모음판(Comparison Sheet) 동일 인물 일괄 대조
     anchor_path = None
@@ -1331,11 +1448,12 @@ JSON으로만 출력하세요:
 중복이 전혀 없으면 "duplicate_groups": [] 로 출력하세요."""
         try:
             cs_resp = None
-            for m_name in ("gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash"):
+            for m_name in ("gemini-3.5-flash-lite", "gemini-3.5-flash"):
                 try:
                     cs_resp = client.models.generate_content(
                         model=m_name,
                         contents=[types.Part.from_bytes(data=sheet_bytes, mime_type="image/jpeg"), cs_prompt],
+                        **_fast_flash_kwargs(m_name),
                     )
                     break
                 except Exception:
@@ -1553,11 +1671,14 @@ def main():
     ap = argparse.ArgumentParser(description="Gemini Vision 기반 보도사진 감별사")
     ap.add_argument("raw_json", help="raw_sources.json 경로")
     ap.add_argument("--out", default="", help="photo_manifest.json 출력 경로")
+    ap.add_argument("--target-photos", type=int, default=6, help="목표 합격 사진 수 달성 시 즉시 감별 중단 (기본 6, 0 이하면 전체 감별)")
+    ap.add_argument("--existing-manifest", default="", help="기존 photo_manifest.json 경로 (누적 감별 시)")
     args = ap.parse_args()
 
     raw_p = Path(args.raw_json).resolve()
     out_p = Path(args.out).resolve() if args.out else None
-    audit_photos(raw_p, out_p)
+    ex_p = Path(args.existing_manifest).resolve() if args.existing_manifest.strip() else None
+    audit_photos(raw_p, out_p, target_photos=args.target_photos, existing_manifest=ex_p)
 
 
 if __name__ == "__main__":

@@ -165,11 +165,12 @@ def get_gemini_client():
     return genai.Client(api_key=api_key)
 
 
-def _generate_with_retry(client, contents, config=None, models=("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash")):
+def _generate_with_retry(client, contents, config=None, models=("gemini-3.5-flash-lite", "gemini-3.5-flash")):
     import time
+    from google.genai import types
     last_err = None
     for model_name in models:
-        for wait_s in (0, 3, 6):
+        for wait_s in (0, 1):
             if wait_s:
                 print(f"  [재시도] {model_name} 일시 혼잡 -> {wait_s}초 후 다시 요청합니다...")
                 time.sleep(wait_s)
@@ -177,6 +178,10 @@ def _generate_with_retry(client, contents, config=None, models=("gemini-3.1-flas
                 kwargs = {"model": model_name, "contents": contents}
                 if config is not None:
                     kwargs["config"] = config
+                elif "lite" not in model_name:
+                    kwargs["config"] = types.GenerateContentConfig(
+                        thinking_config=types.ThinkingConfig(thinking_budget=0),
+                    )
                 return client.models.generate_content(**kwargs)
             except Exception as e:
                 last_err = e
@@ -440,15 +445,33 @@ def _fetch_article_with_trafilatura(url: str) -> dict:
         return result
 
     try:
+        from bs4 import BeautifulSoup
+        soup_clean = BeautifulSoup(downloaded, "html.parser")
+        noise_pat = re.compile(
+            r"(related|rel[_-]|recommend|recommand|popular|ranking|most|top[-_]?news|"
+            r"sidebar|aside|banner|footer|header|comment|reply|cmt|share|sns|ad[-_]|promotion|"
+            r"hot[-_]?news|more[-_]?news|link[-_]?news|best[-_]?news|news[-_]?list|art[-_]?list|"
+            r"관련기사|추천뉴스|추천글|많이본|인기글|댓글|함께볼만한)",
+            re.I,
+        )
+        for bad in list(soup_clean.find_all(["script", "style", "noscript", "iframe", "aside", "nav", "footer", "header", "form", "button"])):
+            bad.decompose()
+        for el in list(soup_clean.find_all(True)):
+            if getattr(el, "attrs", None) is None:
+                continue
+            cls = " ".join(el.get("class") or [])
+            pid = el.get("id") or ""
+            if noise_pat.search(cls) or noise_pat.search(pid):
+                el.decompose()
         extracted_raw = trafilatura.extract(
-            downloaded,
+            str(soup_clean),
             url=url,
             output_format="json",
             with_metadata=True,
             include_images=False,
             include_links=False,
             include_comments=False,
-            favor_recall=True,
+            favor_precision=True,
         )
         if not extracted_raw:
             result["blocked_reason"] = "본문 텍스트를 추출하지 못했습니다 (로그인/유료 구독 전용 또는 동적 페이지일 수 있음)."
@@ -575,6 +598,23 @@ SNS_OUTLET_KO_MAP = {
 }
 
 
+_REPORTER_TITLE_RE = re.compile(
+    r"(?:선임|수석|책임|전문|객원|인턴|논설|편집|보도|취재|영상|사진)?"
+    r"(?:기자|특파원|편집인|편집장|편집국장|논설위원|대기자|리포터|에디터|PD|아나운서|앵커)"
+)
+
+
+def _is_reporter_byline(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    if _REPORTER_TITLE_RE.search(s):
+        return True
+    if re.match(r"^(?:by|글|사진|취재|편집)\s*[:=]?\s*[가-힣A-Za-z·\s]{2,15}$", s, flags=re.I):
+        return True
+    return False
+
+
 def _clean_outlet_name(raw_name: str) -> str:
     s = (raw_name or "").strip()
     low = s.lower()
@@ -582,6 +622,15 @@ def _clean_outlet_name(raw_name: str) -> str:
         return SNS_OUTLET_KO_MAP[low]
     if s.startswith("@"):
         return s.lstrip("@").strip()
+    if _REPORTER_TITLE_RE.search(s):
+        cleaned = re.sub(
+            r"[가-힣A-Za-z·\s]{0,14}\s*" + _REPORTER_TITLE_RE.pattern + r"(?:\s*\([^)]*\))?",
+            "",
+            s,
+        ).strip(" ·|-/,()")
+        if len(cleaned) < 2 or _is_reporter_byline(cleaned):
+            return ""
+        s = cleaned
     return s
 
 
@@ -592,11 +641,14 @@ def _guess_outlet_name(url: str, fallback: str = "") -> str:
             if v not in ("네이버뉴스", "다음뉴스"):
                 return _clean_outlet_name(v)
     if fallback:
-        fb = fallback.strip()
-        fb = re.sub(r"\s*[-|·]\s*.*$", "", fb).strip()
-        if fb and fb not in ("네이버", "네이버뉴스", "다음", "다음뉴스", "NAVER"):
-            return _clean_outlet_name(fb)
-    return _clean_outlet_name(dom or "언론사")
+        parts = [p.strip() for p in re.split(r"\s*[-|·/]\s*", fallback.strip()) if p.strip()]
+        for part in parts:
+            if _is_reporter_byline(part):
+                continue
+            cleaned = _clean_outlet_name(part)
+            if cleaned and cleaned not in ("네이버", "네이버뉴스", "다음", "다음뉴스", "NAVER", "언론사", "검색 출처"):
+                return cleaned
+    return _clean_outlet_name(dom or "언론사") or "언론사"
 
 
 def _is_bad_press_image_url(img_url: str) -> bool:
@@ -605,12 +657,15 @@ def _is_bad_press_image_url(img_url: str) -> bool:
     low = img_url.lower()
     if any(pat in low for pat in BAD_IMAGE_PATTERNS):
         return True
-    # 기자 프로필, 배너, 광고, SNS 공유 버튼, 추적 픽셀 추가 차단
+    # 기자 프로필, 배너, 광고, SNS 공유 버튼, 추적 픽셀, 유튜브·블로그 캡처 추가 차단
     extra_bad = (
         "journalist", "reporter", "profile", "author", "avatar", "sns", "share",
         "btn_", "button", "banner", "pixel", "tracking", "adimg", "/ads/", "/ad/",
         "1x1", "blank.", "spacer", "/thumb/", "promotion", "promo_", "doubleclick",
         "criteo", "taboola", "dable", "mobon", "related_", "hot_news", "card_thumb",
+        "ytimg.com", "youtube.com", "youtu.be", "yt3.ggpht.com",
+        "blogfiles.naver.net", "postfiles.pstatic.net", "blogpfthumb",
+        "tistory.com", "brunch.co.kr", "screencap", "screen_cap", "youtube_",
     )
     if any(pat in low for pat in extra_bad):
         return True
@@ -656,12 +711,15 @@ def _extract_article_and_photo(url: str) -> dict:
 
     soup = BeautifulSoup(html, "html.parser")
 
-    # 언론사명 추출 (네이버·다음 뉴스 등 포털 경유 기사 대응)
+    # 언론사명 추출 (발행사/사이트명 우선, 기자명·직함 메타는 제외)
     meta_outlet = ""
     for sel in [
+        ("meta", {"property": "article:publisher"}),
+        ("meta", {"name": "publisher"}),
+        ("meta", {"property": "og:site_name"}),
+        ("meta", {"name": "application-name"}),
         ("meta", {"property": "og:article:author"}),
         ("meta", {"name": "twitter:creator"}),
-        ("meta", {"property": "og:site_name"}),
     ]:
         tag = soup.find(sel[0], attrs=sel[1])
         if tag and tag.get("content"):
@@ -669,6 +727,13 @@ def _extract_article_and_photo(url: str) -> dict:
             # Daum | 조선일보 -> 조선일보
             if "|" in val and val.split("|", 1)[0].strip().lower() in ("daum", "다음", "다음뉴스"):
                 val = val.split("|", 1)[1].strip()
+            if _is_reporter_byline(val):
+                cleaned_val = _clean_outlet_name(val)
+                if not cleaned_val:
+                    continue
+                val = cleaned_val
+            if val in ("네이버 뉴스", "네이버", "다음뉴스", "Daum", "다음"):
+                continue
             meta_outlet = val
             break
     # 네이버 뉴스 언론사 로고 alt
@@ -727,11 +792,12 @@ def _extract_article_and_photo(url: str) -> dict:
     ]
     exclude_ancestor_pat = re.compile(
         r"(related|rel[_-]|recommend|recommand|popular|ranking|most|top[-_]?news|"
-        r"sidebar|aside|banner|footer|header|comment|share|sns|ad[-_]|promotion|"
+        r"sidebar|aside|banner|footer|header|comment|reply|cmt|share|sns|ad[-_]|promotion|"
         r"hot[-_]?news|issue[-_]?box|series|more[-_]?news|link[-_]?news|"
         r"thumb[-_]?list|photo[-_]?list|gallery[-_]?list|best[-_]?news|widget|"
         r"journalist|reporter|byline|profile|author|news[-_]?list|art[-_]?list|"
-        r"sub[-_]?news|pick[-_]?news|today[-_]?news|click[-_]?news)",
+        r"sub[-_]?news|pick[-_]?news|today[-_]?news|click[-_]?news|"
+        r"관련기사|추천뉴스|추천글|많이본|인기글|댓글|함께볼만한)",
         re.I,
     )
     exclude_img_attr_pat = re.compile(r"(related|recommend|banner|thumb|promo|ad[-_]|관련기사|추천|많이\s*본)", re.I)
@@ -933,32 +999,75 @@ def _extract_article_and_photo(url: str) -> dict:
     out["photo_captions"] = photo_captions
     out["photo_meta_map"] = photo_meta_map
 
-    # 본문 텍스트 추출 (trafilatura 우선, 실패 시 BeautifulSoup fallback)
-    try:
-        ext = trafilatura.extract(
-            html,
-            url=out["url"],
-            output_format="json",
-            with_metadata=True,
-            include_images=False,
-            include_links=False,
-            include_comments=False,
-            favor_recall=True,
+    # 본문 텍스트 추출: 1) 엄격한 본문 컨테이너(#dic_area, #contentArea 등)에서 관련기사/추천/댓글 노이즈 제거 후 추출
+    # 2) 실패 시 정제된 HTML에 대해 trafilatura(favor_precision=True) 사용
+    def _clean_extracted_text(raw_txt: str) -> str:
+        t = (raw_txt or "").strip()
+        # 본문 하단 꼬리 섹션('관련 기사', '추천 뉴스', '많이 본 뉴스', '인기 글', '함께 볼만한 기사', '댓글') 이후 제거
+        tail_pat = re.compile(
+            r"(?:^|\n)\s*(?:\[?\s*(?:관련\s*기사|추천\s*(?:뉴스|글|기사)|많이\s*본\s*(?:뉴스|기사)|"
+            r"인기\s*(?:글|뉴스|기사)|함께\s*볼\s*만한\s*기사|당신만\s*모르는|댓글\s*\d*|베스트\s*댓글)\s*\]?)\s*(?:\n|$)",
+            re.I,
         )
-        if ext:
-            parsed = json.loads(ext)
-            out["text"] = (parsed.get("text") or "").strip()[:5000]
-            if not out["title"] and parsed.get("title"):
-                out["title"] = parsed["title"].strip()
-            if parsed.get("date"):
-                out["published_at"] = parsed["date"].strip()[:10]
-    except Exception:
-        pass
+        m_tail = tail_pat.search(t)
+        if m_tail and m_tail.start() >= 80:
+            t = t[: m_tail.start()].strip()
+        return re.sub(r"\s+", " ", t).strip()[:5000]
+
+    def _strip_noise_from_container(node) -> None:
+        for bad in list(node.find_all(["script", "style", "noscript", "iframe", "aside", "nav", "footer", "header", "form", "button"])):
+            bad.decompose()
+        for el in list(node.find_all(True)):
+            if getattr(el, "attrs", None) is None:
+                continue
+            cls = " ".join(el.get("class") or [])
+            pid = el.get("id") or ""
+            if exclude_ancestor_pat.search(cls) or exclude_ancestor_pat.search(pid):
+                el.decompose()
+
+    main_container_text = ""
+    for sel in strict_body_selectors + ["article"]:
+        c_node = soup.select_one(sel)
+        if c_node:
+            c_copy = BeautifulSoup(str(c_node), "html.parser")
+            _strip_noise_from_container(c_copy)
+            cand_txt = _clean_extracted_text(c_copy.get_text("\n", strip=True))
+            if len(cand_txt) >= 80:
+                main_container_text = cand_txt
+                break
+
+    if main_container_text:
+        out["text"] = main_container_text
+    else:
+        try:
+            soup_clean = BeautifulSoup(html, "html.parser")
+            _strip_noise_from_container(soup_clean)
+            ext = trafilatura.extract(
+                str(soup_clean),
+                url=out["url"],
+                output_format="json",
+                with_metadata=True,
+                include_images=False,
+                include_links=False,
+                include_comments=False,
+                favor_precision=True,
+            )
+            if ext:
+                parsed = json.loads(ext)
+                out["text"] = _clean_extracted_text(parsed.get("text") or "")
+                if not out["title"] and parsed.get("title"):
+                    out["title"] = parsed["title"].strip()
+                if parsed.get("date"):
+                    out["published_at"] = parsed["date"].strip()[:10]
+        except Exception:
+            pass
 
     if len(out["text"]) < 80:
-        body_el = soup.select_one("#dic_area, article, .article_body, .news_view, .view_con")
+        body_el = soup.select_one("#dic_area, #contentArea, article, .article_body, .news_view, .view_con")
         if body_el:
-            out["text"] = re.sub(r"\s+", " ", body_el.get_text(" ", strip=True))[:5000]
+            b_copy = BeautifulSoup(str(body_el), "html.parser")
+            _strip_noise_from_container(b_copy)
+            out["text"] = _clean_extracted_text(b_copy.get_text("\n", strip=True))
 
     out["ok"] = bool(out["title"] and len(out["text"]) >= 60)
     return out
@@ -1191,7 +1300,7 @@ def _resolve_dynamic_url_query(url: str) -> str:
             f"예시 출력: 강타 정유미 결혼설 공식 입장"
         )
         resp = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=prompt,
             config=types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())]),
         )
@@ -1220,7 +1329,7 @@ def _extract_protagonists_and_other_people(topic: str, query: str, body_text: st
 
 JSON만 출력:
 {{"main_protagonists": ["이름1"], "other_mentioned_people": ["타인1", "타인2"]}}"""
-        resp = _generate_with_retry(client, prompt, models=("gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash"))
+        resp = _generate_with_retry(client, prompt, models=("gemini-3.5-flash-lite", "gemini-3.5-flash"))
         parsed = _extract_json_block(resp.text or "")
         mains = [str(x).strip() for x in (parsed.get("main_protagonists") or []) if str(x).strip()]
         others = [str(x).strip() for x in (parsed.get("other_mentioned_people") or []) if str(x).strip()]
@@ -1228,6 +1337,32 @@ JSON만 출력:
         return mains, others
     except Exception:
         return [], []
+
+
+def _check_unofficial_capture_hard_cut(img_url: str, meta: dict) -> tuple:
+    """
+    유튜브·블로그·비공식 영상 캡처 이미지 하드 컷:
+    - 유튜브/블로그 도메인 URL이나 캡션·alt에 유튜버/블로그/영상 캡처 흔적이 있으면 즉시 탈락.
+    """
+    low_url = (img_url or "").lower()
+    unofficial_domains = ("ytimg.com", "youtube.com", "youtu.be", "blogfiles.naver.net", "postfiles.pstatic.net", "tistory.com", "brunch.co.kr")
+    if any(d in low_url for d in unofficial_domains):
+        return True, "유튜브·블로그 출처 이미지 차단"
+
+    cap_alt = " ".join([
+        str(meta.get("img_desc") or ""),
+        str(meta.get("alt") or ""),
+        str(meta.get("caption") or ""),
+    ]).strip()
+    if cap_alt:
+        unofficial_kw = (
+            "유튜버", "유튜브 캡처", "유튜브 영상", "유튜브 화면", "유튜브 갈무리",
+            "블로그 캡처", "블로그 갈무리", "무비띵크", "영상 캡처", "화면 갈무리",
+        )
+        for kw in unofficial_kw:
+            if kw in cap_alt:
+                return True, f"비공식 유튜브·블로그 캡처 차단('{kw}' 감지)"
+    return False, ""
 
 
 def _check_caption_hard_cut(
@@ -1274,13 +1409,20 @@ def _check_caption_hard_cut(
     return False, ""
 
 
-def ingest_press_photo(category: str, query: str = "", input_url: str = "", work_dir: Path = None, max_articles: int = 10) -> dict:
+def ingest_press_photo(
+    category: str,
+    query: str = "",
+    input_url: str = "",
+    work_dir: Path = None,
+    max_articles: int = 3,
+    seed_only: bool = False,
+    append_existing: bool = False,
+) -> dict:
     """
     --photo-mode press_photo 전용 수집기:
-    1) --query 또는 --input-url로 같은 사건을 다룬 국내 언론사 기사 5~12건 수집
-    2) 언론사명, 제목, 날짜, 본문 텍스트, 대표 보도사진 URL(og:image / 본문 첫 이미지) 추출
-    3) 불량/기본 아이콘·가로 500px 미만 필터 적용 후 temp_press_photos/ 다운로드
-    4) evidence/visual_rights.json 자동 기록
+    1) --seed-only 시 대표 기사 1건만 우선 수집 (속도 최적화)
+    2) --append 시 기존 raw_sources.json 및 합격 사진을 유지한 채 새로운 언론사만 추가 수집
+    3) 최대 수집 언론사 수는 대표 1곳 + 추가 최대 2곳(max_articles=3)으로 제한
     """
     if work_dir is None:
         work_dir = SKILL_DIR / "work" / f"run_{category}"
@@ -1290,19 +1432,29 @@ def ingest_press_photo(category: str, query: str = "", input_url: str = "", work
     photo_dir.mkdir(parents=True, exist_ok=True)
     rejected_dir.mkdir(parents=True, exist_ok=True)
     ev_dir.mkdir(parents=True, exist_ok=True)
-    # 이전 실행의 임시 보도사진 및 격리 폴더 정리 (새 기사와 섞임 방지)
-    for pat in ("press_*.jpg", "split_*.jpg", "split2_*.jpg", "split2v_*.jpg", "clean_*.jpg", "anchor_*.jpg"):
-        for old_p in photo_dir.glob(pat):
+
+    existing_raw_path = work_dir / "raw_sources.json"
+    existing_raw = {}
+    if append_existing and existing_raw_path.exists():
+        try:
+            existing_raw = json.loads(existing_raw_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing_raw = {}
+
+    if not existing_raw:
+        # 이전 실행의 임시 보도사진 및 격리 폴더 정리 (새 기사와 섞임 방지)
+        for pat in ("press_*.jpg", "split_*.jpg", "split2_*.jpg", "split2v_*.jpg", "clean_*.jpg", "anchor_*.jpg"):
+            for old_p in photo_dir.glob(pat):
+                try:
+                    old_p.unlink()
+                except OSError:
+                    pass
+        for old_r in rejected_dir.glob("*"):
             try:
-                old_p.unlink()
+                if old_r.is_file():
+                    old_r.unlink()
             except OSError:
                 pass
-    for old_r in rejected_dir.glob("*"):
-        try:
-            if old_r.is_file():
-                old_r.unlink()
-        except OSError:
-            pass
 
     today_ymd = datetime.date.today().strftime("%Y%m%d")
     today_iso = datetime.date.today().isoformat()
@@ -1359,81 +1511,118 @@ def ingest_press_photo(category: str, query: str = "", input_url: str = "", work
         else:
             search_q = rss_defaults.get(category, "한국 뉴스")
 
-    print(f"  [2/4] 다중 언론사 기사 검색 중 (키워드: '{search_q}')...")
-    # 주인공 및 타인 목록 사전 추출 (제목 고정 검색 + HTML 캡션 하드 컷용)
-    seed_title = ""
-    seed_text = ""
-    if prefetched:
-        first_pre = next(iter(prefetched.values()))
-        seed_title = first_pre.get("title", "")
-        seed_text = first_pre.get("text", "")
-    main_protagonists, other_mentioned_people = _extract_protagonists_and_other_people(
-        seed_title or search_q, search_q, seed_text
-    )
-    if main_protagonists:
-        print(f"  [인물 잠금] 주인공: {main_protagonists} | 함께 언급된 타인(차단 대상): {other_mentioned_people or ['(없음)']}")
-        # 검색 키워드에 주인공 이름이 빠져 있으면 강제 고정
-        if main_protagonists[0] not in search_q:
-            search_q = f"{main_protagonists[0]} {search_q}".strip()
+    if seed_only and input_url and candidate_urls:
+        print(f"  [2/4] 대표 기사 단독 수집 모드(--seed-only) -> 추가 언론사 검색 생략")
+        seed_title = prefetched[candidate_urls[0]].get("title", "") if candidate_urls[0] in prefetched else ""
+        seed_text = prefetched[candidate_urls[0]].get("text", "") if candidate_urls[0] in prefetched else ""
+        main_protagonists, other_mentioned_people = _extract_protagonists_and_other_people(
+            seed_title or search_q, search_q, seed_text
+        )
+        person_locked_in_title = bool(main_protagonists and (not seed_title or any(mp in seed_title for mp in main_protagonists)))
+        if main_protagonists and person_locked_in_title:
+            print(f"  [인물 잠금] 주인공: {main_protagonists} | 함께 언급된 타인(차단 대상): {other_mentioned_people or ['(없음)']}")
+        elif main_protagonists:
+            main_protagonists = []
+            other_mentioned_people = []
+    else:
+        print(f"  [2/4] 다중 언론사 기사 검색 중 (키워드: '{search_q}')...")
+        # 주인공 및 타인 목록 사전 추출 (제목 고정 검색 + HTML 캡션 하드 컷용)
+        seed_title = ""
+        seed_text = ""
+        if prefetched:
+            first_pre = next(iter(prefetched.values()))
+            seed_title = first_pre.get("title", "")
+            seed_text = first_pre.get("text", "")
+        main_protagonists, other_mentioned_people = _extract_protagonists_and_other_people(
+            seed_title or search_q, search_q, seed_text
+        )
+        person_locked_in_title = bool(main_protagonists and (not seed_title or any(mp in seed_title for mp in main_protagonists)))
+        if main_protagonists and person_locked_in_title:
+            print(f"  [인물 잠금] 주인공: {main_protagonists} | 함께 언급된 타인(차단 대상): {other_mentioned_people or ['(없음)']}")
+            # 검색 키워드에 주인공 이름이 빠져 있으면 강제 고정
+            if main_protagonists[0] not in search_q:
+                search_q = f"{main_protagonists[0]} {search_q}".strip()
+        elif main_protagonists:
+            print(f"  [작품·이슈 중심] 대표 제목에 특정 인물 미포함 -> 작품/주제 키워드('{search_q}') 기준 수집 (참고 인물: {main_protagonists})")
+            main_protagonists = []
+            other_mentioned_people = []
 
-    naver_urls = _search_naver_news_urls(search_q, max_urls=28)
-    for u in naver_urls:
-        if u not in candidate_urls:
-            candidate_urls.append(u)
-
-    # 검색 결과가 8건 미만이면 짧은 3단어 키워드로 2차 확장 검색 (반드시 주인공 이름 고정)
-    if len(candidate_urls) < 8 and len(search_q.split()) > 3:
-        short_q = " ".join(search_q.split()[:3])
-        if main_protagonists and main_protagonists[0] not in short_q:
-            short_q = f"{main_protagonists[0]} {short_q}".strip()
-        for u in _search_naver_news_urls(short_q, max_urls=20):
+        naver_urls = _search_naver_news_urls(search_q, max_urls=15)
+        for u in naver_urls:
             if u not in candidate_urls:
                 candidate_urls.append(u)
 
-    # 주인공 단독 보도사진이 부족할 수 있으므로 '주인공 포토' 보조 검색도 1회 추가
-    if main_protagonists:
-        for u in _search_naver_news_urls(f"{main_protagonists[0]} 포토", max_urls=10):
-            if u not in candidate_urls:
-                candidate_urls.append(u)
+        # 검색 결과가 6건 미만이면 짧은 3단어 키워드로 2차 확장 검색 (반드시 주인공 이름 고정)
+        if len(candidate_urls) < 6 and len(search_q.split()) > 3:
+            short_q = " ".join(search_q.split()[:3])
+            if main_protagonists and main_protagonists[0] not in short_q:
+                short_q = f"{main_protagonists[0]} {short_q}".strip()
+            for u in _search_naver_news_urls(short_q, max_urls=10):
+                if u not in candidate_urls:
+                    candidate_urls.append(u)
 
-    # 네이버 검색 결과가 적으면 Google News RSS 보조
-    if len(candidate_urls) < 6:
-        try:
-            rss_items = _fetch_google_news_rss(search_q, max_items=8)
-            for it in rss_items:
-                if it.get("url") and it["url"] not in candidate_urls:
-                    candidate_urls.append(it["url"])
-        except Exception:
-            pass
+        # 주인공 단독 보도사진이 부족할 수 있으므로 '주인공 포토' 보조 검색도 1회 추가
+        if main_protagonists:
+            for u in _search_naver_news_urls(f"{main_protagonists[0]} 포토", max_urls=6):
+                if u not in candidate_urls:
+                    candidate_urls.append(u)
 
-    print(f"  [3/4] 기사 본문 + 보도사진 추출 및 필터링 중 (후보 {len(candidate_urls)}건)...")
-    sources = []
+        # 네이버 검색 결과가 적으면 Google News RSS 보조
+        if len(candidate_urls) < 4:
+            try:
+                rss_items = _fetch_google_news_rss(search_q, max_items=6)
+                for it in rss_items:
+                    if it.get("url") and it["url"] not in candidate_urls:
+                        candidate_urls.append(it["url"])
+            except Exception:
+                pass
+
+    print(f"  [3/4] 기사 본문 + 보도사진 추출 및 필터링 중 (후보 {len(candidate_urls)}건, 최대 기사 {max(1, max_articles)}건)...")
+    sources = list(existing_raw.get("sources") or []) if existing_raw else []
     visual_rights = []
     photo_meta_records = []
     seen_hashes = set()
-    seen_urls = set()
-    seen_titles = set()
-    body_excerpts = []
-    photo_count = 0
-    max_total_photos = 24
-    max_articles = max(max_articles, 12)
+    seen_urls = {str(s.get("url") or "") for s in sources if s.get("url")}
+    seen_outlets = {str(s.get("outlet") or "").strip() for s in sources if s.get("outlet")}
+    seen_titles = {re.sub(r"[^0-9A-Za-z가-힣]+", "", str(s.get("title") or ""))[:28] for s in sources if s.get("title")}
+    body_excerpts = [str(existing_raw.get("source_excerpt") or "")] if existing_raw and existing_raw.get("source_excerpt") else []
+    existing_press_photos = list(existing_raw.get("press_photos") or []) if existing_raw else []
+    for ep in existing_press_photos:
+        if ep.get("image_url"):
+            seen_urls.add(str(ep["image_url"]))
+    existing_max_idx = 0
+    for pf in photo_dir.glob("press_*.jpg"):
+        m_idx = re.match(r"press_(\d+)", pf.stem)
+        if m_idx:
+            existing_max_idx = max(existing_max_idx, int(m_idx.group(1)))
+    photo_count = max(len(existing_press_photos), existing_max_idx)
+    max_total_photos = 12
+    max_articles = max(1, max_articles)
+    if existing_raw:
+        print(f"  [누적 수집] 기존 기사 {len(sources)}건 / 기존 사진 {len(existing_press_photos)}장 유지 -> 새 언론사 추가 탐색")
 
     for u in candidate_urls:
         if len(sources) >= max_articles:
             break
+        if u in seen_urls:
+            continue
         art = prefetched.get(u) or _extract_article_and_photo(u)
         if not art["ok"]:
             continue
+        if existing_raw and art.get("outlet") and art["outlet"].strip() in seen_outlets:
+            continue
 
-        # 첫 번째 수집 기사에서 아직 주인공/타인 추출이 안 된 경우 보완 추출
-        if not main_protagonists and art.get("text"):
+        # 첫 번째 수집 기사에서 아직 주인공/타인 추출이 안 된 경우 보완 추출 (대표 제목에 인물이 있을 때만 잠금)
+        if not main_protagonists and person_locked_in_title and art.get("text"):
             main_protagonists, other_mentioned_people = _extract_protagonists_and_other_people(
                 art.get("title", ""), search_q, art.get("text", "")
             )
             if main_protagonists:
                 print(f"  [인물 잠금 보완] 주인공: {main_protagonists} | 타인 차단 대상: {other_mentioned_people or ['(없음)']}")
 
-        # 교차 검색 기사 제목 잠금: 대표 기사가 아닌 추가 기사는 반드시 제목에 주인공 이름이 포함되고 타인 단독 기사가 아니어야 사진 수집
+        # 교차 검색 기사 제목 잠금:
+        # - 인물 중심 기사: 추가 기사 제목에 주인공 이름 포함 필수
+        # - 작품/이슈 중심 기사: 대표 검색어 핵심 토큰(2글자 이상) 중 1개 이상 포함 필수
         is_primary_article = (input_url and u == input_url.strip()) or (len(sources) == 0 and not input_url)
         skip_photos_by_title = False
         if not is_primary_article and main_protagonists:
@@ -1441,17 +1630,26 @@ def ingest_press_photo(category: str, query: str = "", input_url: str = "", work
             has_main_t = any(mp in title_t for mp in main_protagonists)
             has_other_t = any(op in title_t for op in other_mentioned_people)
             if not has_main_t:
-                skip_photos_by_title = True
-                print(f"    -> [교차검색 제목 차단] {art['outlet']} | '{title_t[:36]}' (주인공 이름 미포함)")
+                print(f"    -> [교차검색 제목 차단·폐기] {art['outlet']} | '{title_t[:36]}' (주인공 이름 미포함)")
+                continue
             elif has_other_t and len(main_protagonists) == 1 and "스타랭킹" not in title_t and "랭킹" not in title_t and not title_t.startswith(main_protagonists[0]):
                 # 타인과 함께 제목에 걸렸는데 주인공 중심 기사가 아닌 경우 주의 표시(캡션 하드컷으로 정밀 판정)
                 pass
+        elif not is_primary_article and not main_protagonists:
+            title_t = art.get("title", "")
+            core_toks = [w for w in re.sub(r"[^0-9A-Za-z가-힣\s]", " ", search_q).split() if len(w) >= 2][:3]
+            if core_toks and not any(tok in title_t for tok in core_toks):
+                print(f"    -> [교차검색 주제 차단·폐기] {art['outlet']} | '{title_t[:36]}' (핵심 주제어 미포함)")
+                continue
 
         norm_title = re.sub(r"[^0-9A-Za-z가-힣]+", "", art["title"])[:28]
         if norm_title and norm_title in seen_titles:
             continue
         if norm_title:
             seen_titles.add(norm_title)
+        if art.get("outlet"):
+            seen_outlets.add(art["outlet"].strip())
+        seen_urls.add(u)
         saved_list = []
         remaining = max_total_photos - photo_count
         if art["photo_candidates"] and remaining > 0 and not skip_photos_by_title:
@@ -1470,12 +1668,14 @@ def ingest_press_photo(category: str, query: str = "", input_url: str = "", work
             src_u_key = p_info.get("source_image_url") or p_info["image_url"]
             m_ctx = meta_map.get(src_u_key) or meta_map.get(p_info["image_url"]) or {}
             cap_text = m_ctx.get("caption") or (art.get("photo_captions") or {}).get(src_u_key, "") or (art.get("photo_captions") or {}).get(p_info["image_url"], "")
-            hard_cut, hc_reason = _check_caption_hard_cut(
-                m_ctx,
-                art.get("title", ""),
-                main_protagonists,
-                other_mentioned_people,
-            )
+            hard_cut, hc_reason = _check_unofficial_capture_hard_cut(p_info["image_url"], m_ctx)
+            if not hard_cut:
+                hard_cut, hc_reason = _check_caption_hard_cut(
+                    m_ctx,
+                    art.get("title", ""),
+                    main_protagonists,
+                    other_mentioned_people,
+                )
             lp_path = Path(p_info["local_path"])
             meta_entry = {
                 "filename": lp_path.name,
@@ -1547,6 +1747,14 @@ def ingest_press_photo(category: str, query: str = "", input_url: str = "", work
 
     # photo_meta.json 저장 (HTML 캡션·alt·직전/직후 문단·기사 제목·하드컷 이력)
     photo_meta_path = work_dir / "photo_meta.json"
+    if existing_raw and photo_meta_path.exists():
+        try:
+            old_pm = json.loads(photo_meta_path.read_text(encoding="utf-8"))
+            old_records = old_pm.get("photos") or []
+            seen_pm_names = {r.get("filename") for r in photo_meta_records}
+            photo_meta_records = [r for r in old_records if r.get("filename") not in seen_pm_names] + photo_meta_records
+        except Exception:
+            pass
     photo_meta_doc = {
         "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "query": search_q,
@@ -1558,12 +1766,39 @@ def ingest_press_photo(category: str, query: str = "", input_url: str = "", work
 
     # evidence/visual_rights.json 즉시 저장
     vr_path = ev_dir / "visual_rights.json"
+    if existing_raw and vr_path.exists():
+        try:
+            old_vr = json.loads(vr_path.read_text(encoding="utf-8"))
+            old_vr_photos = old_vr.get("photos") or []
+            seen_vr_paths = {r.get("local_path") for r in visual_rights}
+            visual_rights = [r for r in old_vr_photos if r.get("local_path") not in seen_vr_paths] + visual_rights
+        except Exception:
+            pass
+    new_press_photos = [
+        {
+            "outlet": p["outlet"],
+            "article_title": p.get("article_title", ""),
+            "url": p["article_url"],
+            "image_url": p["image_url"],
+            "local_photo_path": p["local_path"],
+            "original_filename": p["original_filename"],
+            "caption": p.get("caption", ""),
+            "alt": p.get("alt", ""),
+            "img_desc": p.get("img_desc", ""),
+            "width": p["width"],
+            "height": p["height"],
+        }
+        for p in visual_rights
+        if not any(ep.get("local_photo_path") == p.get("local_path") for ep in existing_press_photos)
+    ]
+    all_press_photos = existing_press_photos + new_press_photos
+    total_valid_cnt = len(all_press_photos)
     vr_doc = {
         "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "photo_mode": "press_photo",
         "query": search_q,
         "total_articles": len(sources),
-        "total_valid_photos": photo_count,
+        "total_valid_photos": total_valid_cnt,
         "filter_rules": {
             "min_width_px": 500,
             "min_height_px": 280,
@@ -1571,9 +1806,9 @@ def ingest_press_photo(category: str, query: str = "", input_url: str = "", work
         },
         "photos": visual_rights,
     }
-    recommended_cards = 1 if photo_count <= 1 else min(9, photo_count + 1)
+    recommended_cards = 1 if total_valid_cnt <= 1 else min(9, total_valid_cnt + 1)
     vr_path.write_text(json.dumps(vr_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"  [4/4] 고유 보도사진 {photo_count}장 저장 완료 (중복 제외) -> 추천 카드 장수: {recommended_cards}장")
+    print(f"  [4/4] 고유 보도사진 {total_valid_cnt}장 저장 완료 (중복 제외) -> 추천 카드 장수: {recommended_cards}장")
     print(f"        저장 경로: {photo_dir} | 시각 권리 증빙: {vr_path}")
 
     return {
@@ -1582,29 +1817,14 @@ def ingest_press_photo(category: str, query: str = "", input_url: str = "", work
         "date": today_ymd,
         "ingest_mode": "press_photo",
         "photo_mode": "press_photo",
-        "unique_photo_count": photo_count,
+        "unique_photo_count": total_valid_cnt,
         "recommended_cards": recommended_cards,
         "search_keywords": search_q,
         "primary_url": input_url or sources[0].get("url", ""),
         "source_excerpt": "\n".join(body_excerpts)[:8000],
         "facts": [s["title"] for s in sources[:8]],
         "sources": sources,
-        "press_photos": [
-            {
-                "outlet": p["outlet"],
-                "article_title": p.get("article_title", ""),
-                "url": p["article_url"],
-                "image_url": p["image_url"],
-                "local_photo_path": p["local_path"],
-                "original_filename": p["original_filename"],
-                "caption": p.get("caption", ""),
-                "alt": p.get("alt", ""),
-                "img_desc": p.get("img_desc", ""),
-                "width": p["width"],
-                "height": p["height"],
-            }
-            for p in visual_rights
-        ],
+        "press_photos": all_press_photos,
         "main_protagonists": main_protagonists,
         "other_mentioned_people": other_mentioned_people,
         "photo_meta_path": str(photo_meta_path),
@@ -1849,6 +2069,9 @@ def main():
     ap.add_argument("--input-url", default="")
     ap.add_argument("--input-text", default="")
     ap.add_argument("--capture-img", default="")
+    ap.add_argument("--seed-only", action="store_true", help="대표 기사 1건만 우선 수집 (속도 최적화)")
+    ap.add_argument("--append", action="store_true", help="기존 raw_sources.json·보도사진에 새 언론사만 누적 수집")
+    ap.add_argument("--max-articles", type=int, default=3, help="최대 수집 기사 수 (기본 3: 대표 1 + 추가 최대 2곳)")
     ap.add_argument("--out", default="raw_sources.json")
     args = ap.parse_args()
 
@@ -1864,7 +2087,9 @@ def main():
                 query=args.query,
                 input_url=args.input_url,
                 work_dir=out_p.parent,
-                max_articles=12,
+                max_articles=args.max_articles,
+                seed_only=args.seed_only,
+                append_existing=args.append,
             )
         elif args.viral_remake:
             data = ingest_viral_remake(category, text_or_path=args.input_text, img_path=args.capture_img)

@@ -116,20 +116,98 @@ def compute_upscale_check(
     return scale, crop_w, ok
 
 
+def auto_trim_borders(
+    im: Image.Image,
+    max_trim_ratio: float = 0.40,
+    min_remain_px: int = 200,
+) -> Image.Image:
+    """
+    원본 이미지의 상·하·좌·우 가장자리에 붙어 있는 단색 흰색/회색/검은색 여백(테두리)을
+    자동으로 감지해 잘라냅니다.
+    """
+    rgb = im.convert("RGB")
+    arr = np.array(rgb, dtype=np.float32)
+    h, w = arr.shape[:2]
+    if h < min_remain_px or w < min_remain_px:
+        return rgb
+
+    def _is_border_line(line: np.ndarray) -> bool:
+        # line shape: (N, 3)
+        std_val = float(line.std())
+        mean_val = float(line.mean())
+        ch_means = line.mean(axis=0)
+        chroma = float(ch_means.max() - ch_means.min())
+        # 흰색/밝은 회색 여백
+        if mean_val >= 232.0 and std_val <= 14.0 and chroma <= 20.0:
+            return True
+        # 균일한 중간 회색 여백
+        if std_val <= 6.5 and chroma <= 12.0:
+            return True
+        # 검은색 레터박스 여백
+        if mean_val <= 16.0 and std_val <= 8.0 and chroma <= 12.0:
+            return True
+        return False
+
+    max_top = int(h * max_trim_ratio)
+    max_bot = int(h * max_trim_ratio)
+    max_left = int(w * max_trim_ratio)
+    max_right = int(w * max_trim_ratio)
+
+    top = 0
+    while top < max_top and (h - top) > min_remain_px and _is_border_line(arr[top]):
+        top += 1
+
+    bottom = h
+    while (h - bottom) < max_bot and (bottom - top) > min_remain_px and _is_border_line(arr[bottom - 1]):
+        bottom -= 1
+
+    left = 0
+    while left < max_left and (w - left) > min_remain_px and _is_border_line(arr[top:bottom, left]):
+        left += 1
+
+    right = w
+    while (w - right) < max_right and (right - left) > min_remain_px and _is_border_line(arr[top:bottom, right - 1]):
+        right -= 1
+
+    if top > 0 or bottom < h or left > 0 or right < w:
+        return rgb.crop((left, top, right, bottom))
+    return rgb
+
+
+def _is_poster_like_image(rgb_im: Image.Image, faces: List[Tuple[int, int, int, int]]) -> bool:
+    """
+    영화 포스터·타이틀 로고 그래픽처럼 정중앙 제목 보호가 필요한 이미지인지 판별합니다.
+    - 중앙 가로대(y: 25%~75%, x: 20%~80%)에 고대비 타이포/로고 엣지가 밀집해 있거나
+    - 얼굴이 여러 명 분산되어 있어 한쪽 얼굴에 맞추면 중앙이 잘리는 경우 True.
+    """
+    arr = np.array(rgb_im.convert("RGB"))
+    h, w = arr.shape[:2]
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 80, 180)
+    center_band = edges[int(h * 0.25):int(h * 0.75), int(w * 0.20):int(w * 0.80)]
+    center_density = float(np.mean(center_band > 0)) if center_band.size else 0.0
+    if center_density >= 0.075 and len(faces) <= 2:
+        return True
+    if len(faces) >= 3:
+        return True
+    return False
+
+
 def check_face_safe_crop(
     im: Image.Image,
     target_w: int = CARD_W,
     target_h: int = CARD_H,
     margin_ratio: float = 0.10,
     prefer_upper_shift: bool = False,
+    center_crop: bool = False,
 ) -> Tuple[Image.Image, bool]:
     """
     100% 풀블리드(cover) 크롭 + 얼굴 안전 여백(x: 10% ~ 90%) 검증:
-    - 검출된 모든 얼굴 바운딩 박스가 [margin_ratio, 1 - margin_ratio] 가로 구간에
-      100% 들어오도록 크롭 위치를 자동 보정합니다.
-    - 얼굴 간격이 너무 넓어 단일 풀블리드에서 좌우 잘림이 불가피하면 (crop, False)를 반환합니다.
+    - 크롭 전 auto_trim_borders()로 상하좌우 단색 여백을 자동 제거합니다.
+    - 포스터·타이틀 로고 이미지는 정중앙(center crop) 기준으로 배치합니다.
+    - 크롭 좌표(left, top)는 [0, max_x], [0, max_y] 범위로 엄격히 clamp하여 빈 여백이 생기지 않게 합니다.
     """
-    src = im.convert("RGB")
+    src = auto_trim_borders(im.convert("RGB"))
     sw, sh = src.size
     faces = detect_faces(src)
 
@@ -144,8 +222,12 @@ def check_face_safe_crop(
     safe_max_x = target_w * (1.0 - margin_ratio)
     safe_span_x = safe_max_x - safe_min_x
 
+    use_center = center_crop or _is_poster_like_image(src, faces)
     is_safe = True
-    if faces:
+    if use_center:
+        left = max_x // 2
+        top = max_y // 2
+    elif faces:
         min_fx = min(f[0] for f in faces) * scale
         max_fx2 = max(f[0] + f[2] for f in faces) * scale
         min_fy = min(f[1] for f in faces) * scale
@@ -163,9 +245,7 @@ def check_face_safe_crop(
                 left = max_allowed_left
         else:
             is_safe = False
-            fx0, _, fw0, _ = faces[0]
-            cx0 = (fx0 + fw0 / 2.0) * scale
-            left = int(round(cx0 - target_w / 2.0))
+            left = max_x // 2
 
         left = max(0, min(max_x, left))
 
@@ -181,7 +261,6 @@ def check_face_safe_crop(
         if (max_fy2 - top) > target_h * 0.72:
             top = min(int(round(max_fy2 - target_h * 0.72)), int(round(head_top)))
         if prefer_upper_shift and max_y > 0:
-            # split_v 아래 칸: 하단 텍스트(y_rel >= 285)와 얼굴이 겹치지 않도록 머리 위 여백을 최소한으로 두고 얼굴을 위로 끌어올림
             tight_head_top = max(0.0, min_fy - max_fh * 0.18)
             safe_upper_top = int(round(max(top, tight_head_top)))
             if (max_fy2 - safe_upper_top) > target_h * 0.45:
@@ -191,6 +270,8 @@ def check_face_safe_crop(
         left = max_x // 2
         top = min(max_y, int(round(max_y * 0.12)))
 
+    left = max(0, min(max_x, left))
+    top = max(0, min(max_y, top))
     return resized.crop((left, top, left + target_w, top + target_h)), is_safe
 
 
@@ -199,13 +280,20 @@ def render_face_aware_cover(
     target_w: int = CARD_W,
     target_h: int = CARD_H,
     prefer_upper_shift: bool = False,
+    center_crop: bool = False,
 ) -> Image.Image:
     """
     100% 풀블리드(cover) 크롭:
-    - OpenCV 얼굴 인식으로 검출된 얼굴이 좌우 안전 여백(10% ~ 90%) 안에 들어오도록
-      X좌표를 자동 보정하고, 머리 위 여백을 확보합니다.
+    - 가장자리 단색 여백을 자동 제거한 뒤, 포스터/로고 이미지는 정중앙 크롭을 유지하고
+      인물 사진은 좌우 안전 여백(10% ~ 90%) 안에 들어오도록 보정합니다.
     """
-    cropped, _ = check_face_safe_crop(im, target_w=target_w, target_h=target_h, prefer_upper_shift=prefer_upper_shift)
+    cropped, _ = check_face_safe_crop(
+        im,
+        target_w=target_w,
+        target_h=target_h,
+        prefer_upper_shift=prefer_upper_shift,
+        center_crop=center_crop,
+    )
     return cropped
 
 

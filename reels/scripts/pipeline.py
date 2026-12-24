@@ -101,6 +101,7 @@ def main() -> None:
 
     print("\n=== 제작 완료 ===")
     print(f"- 완성 영상: {render_info['final_reels_mp4']}")
+    print(f"- 릴스 커버: {render_info['reels_cover_jpg']}")
     print(f"- 안전구역 점검표: {render_info['debug_safezone_grid_jpg']}")
     print(f"- 인스타/쇼츠 캡션: {caption_path}")
     print(f"- 총 길이: {render_info['duration_sec']}초 ({render_info['total_frames']}프레임)")

@@ -243,8 +243,16 @@ def run_preflight(bible_path: Path) -> bool:
                 seen_paths.add(norm_ip)
     if slides_sorted and slides_sorted[0].get("visual_mode") == "press_photo" and "cover_score" in slides_sorted[0]:
         cs = int(slides_sorted[0].get("cover_score") or 0)
-        if cs < 8:
-            dup_err.append(f"표지(카드 1) cover_score={cs} (8점 이상만 허용)")
+        _pm_path = bible_path.parent / "photo_manifest.json"
+        _pm_cov0 = False
+        if _pm_path.exists():
+            try:
+                _pm_cov0 = int(json.loads(_pm_path.read_text(encoding="utf-8")).get("cover_qualified_count", 0)) == 0
+            except Exception:
+                pass
+        min_cs = 6 if _pm_cov0 else 8
+        if cs < min_cs:
+            dup_err.append(f"표지(카드 1) cover_score={cs} ({min_cs}점 이상만 허용)")
     if dup_err:
         errors.append(f"[Gate 13] 1사진 1사용·표지 자격 검사 실패: {', '.join(dup_err)}")
     else:
@@ -336,6 +344,46 @@ def run_qa(bible_path: Path) -> bool:
                         )
             except Exception as e:
                 errors.append(f"{p.name} 선명도 검사 실패: {e}")
+
+        # 좌·우·상·하 가장자리(폭/높이 3% 이상) 단색 흰색/회색 빈 띠(Border) 감지 QA 게이트
+        try:
+            import numpy as np
+            rgb_arr = np.array(im.convert("RGB"), dtype=np.float32)
+            ih, iw = rgb_arr.shape[:2]
+            strip_w = max(1, int(round(iw * 0.03)))
+            strip_h = max(1, int(round(ih * 0.03)))
+
+            def _is_solid_white_gray_strip(strip: "np.ndarray", axis_line: int) -> bool:
+                # axis_line=0 -> 세로 띠(열 단위 검사), axis_line=1 -> 가로 띠(행 단위 검사)
+                if axis_line == 0:
+                    lines = [strip[:, c, :] for c in range(strip.shape[1])]
+                else:
+                    lines = [strip[r, :, :] for r in range(strip.shape[0])]
+                solid_cnt = 0
+                for ln in lines:
+                    std_v = float(ln.std())
+                    mean_v = float(ln.mean())
+                    ch_m = ln.mean(axis=0)
+                    chroma = float(ch_m.max() - ch_m.min())
+                    if ((mean_v >= 180.0 and std_v <= 10.0 and chroma <= 18.0) or (mean_v >= 90.0 and std_v <= 4.0 and chroma <= 12.0)):
+                        solid_cnt += 1
+                return (solid_cnt / max(1, len(lines))) >= 0.90
+
+            bad_edges = []
+            if _is_solid_white_gray_strip(rgb_arr[:, :strip_w, :], 0):
+                bad_edges.append("좌측")
+            if _is_solid_white_gray_strip(rgb_arr[:, iw - strip_w:, :], 0):
+                bad_edges.append("우측")
+            if _is_solid_white_gray_strip(rgb_arr[:strip_h, :, :], 1):
+                bad_edges.append("상단")
+            if _is_solid_white_gray_strip(rgb_arr[ih - strip_h:, :, :], 1):
+                bad_edges.append("하단")
+            if bad_edges:
+                errors.append(
+                    f"{p.name} 가장자리 빈 띠(Border) QA 불합격: {', '.join(bad_edges)} 가장자리 3% 이상 단색 흰색/회색 여백 감지"
+                )
+        except Exception as e:
+            errors.append(f"{p.name} 가장자리 빈 띠 검사 실패: {e}")
 
             # 상하 2단 컷(split_v) 아래 칸 얼굴-텍스트 충돌 검사 (y: 950~1250)
             is_split_v = (

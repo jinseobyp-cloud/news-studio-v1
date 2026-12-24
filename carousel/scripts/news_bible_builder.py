@@ -64,17 +64,23 @@ def get_gemini_client():
     return genai.Client(api_key=api_key)
 
 
-def _generate_with_retry(client, prompt: str, models=("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash")):
+def _generate_with_retry(client, prompt: str, models=("gemini-3.5-flash-lite", "gemini-3.5-flash")):
     import time
+    from google.genai import types
+    fast_flash_cfg = types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
+    )
     last_err = None
     for model_name in models:
-        for wait_s in (0, 2):
+        for wait_s in (0, 1):
             if wait_s:
                 print(f"  [재시도] {model_name} 일시 혼잡 -> {wait_s}초 후 다시 요청합니다...", flush=True)
                 time.sleep(wait_s)
             try:
                 print(f"  [AI 호출] {model_name} 요청 중...", flush=True)
-                return client.models.generate_content(model=model_name, contents=prompt)
+                if "lite" in model_name:
+                    return client.models.generate_content(model=model_name, contents=prompt)
+                return client.models.generate_content(model=model_name, contents=prompt, config=fast_flash_cfg)
             except Exception as e:
                 last_err = e
                 msg = str(e).upper()
@@ -276,9 +282,11 @@ def _extract_mandatory_facts(client, raw: dict, fact_sheet: dict) -> dict:
     excerpt = str(raw.get("source_excerpt") or "")[:3800]
     topic = str(raw.get("topic") or fact_sheet.get("topic") or "")
     prompt = f"""당신은 시사 매거진의 데스크(편집국장)입니다.
-아래 기사 원문에서 카드뉴스 본문에 **반드시 빠짐없이 들어가야 할 핵심 팩트 4가지**를 추출해 JSON으로 출력하세요.
+먼저 [기사 제목/주제]를 기준으로 이번 콘텐츠의 **단일 핵심 주제(주인공 인물, 작품명, 사건)**를 하나로 확정하세요.
+수집된 원문 발췌에 핵심 주제와 무관한 다른 인물, 다른 작품, 다른 사건(예: 페이지 하단 관련 기사, 추천 글, 타인 인터뷰 등)이 섞여 있더라도 **절대 추출하지 말고 과감히 폐기**하세요.
+오직 확정된 단일 핵심 주제에 해당하는 **반드시 들어가야 할 핵심 팩트 4가지**만 추출해 JSON으로 출력하세요.
 
-[주제]: {topic}
+[기사 제목/주제]: {topic}
 [팩트 시트]: {json.dumps(fact_sheet, ensure_ascii=False)}
 [기사 원문 발췌]:
 {excerpt}
@@ -328,6 +336,87 @@ def _extract_mandatory_facts(client, raw: dict, fact_sheet: dict) -> dict:
         }
 
 
+_OUTLET_REPORTER_RE = re.compile(
+    r"(?:선임|수석|책임|전문|객원|인턴|논설|편집|보도|취재|영상|사진)?"
+    r"(?:기자|특파원|편집인|편집장|편집국장|논설위원|대기자|리포터|에디터|PD|아나운서|앵커)"
+)
+
+
+def _sanitize_outlet_label(raw_name: str) -> str:
+    """언론사명 자리에서 기자 이름·직함(예: '이창석 선임기자(편집인)')을 제거한다."""
+    s = (raw_name or "").strip()
+    if not s:
+        return ""
+    if _OUTLET_REPORTER_RE.search(s):
+        cleaned = re.sub(
+            r"[가-힣A-Za-z·\s]{0,14}\s*" + _OUTLET_REPORTER_RE.pattern + r"(?:\s*\([^)]*\))?",
+            "",
+            s,
+        ).strip(" ·|-/,()")
+        if len(cleaned) < 2 or _OUTLET_REPORTER_RE.search(cleaned):
+            return ""
+        return cleaned
+    return s
+
+
+def _measure_body_lines_for_audit(text: str) -> list[str]:
+    """렌더러(35px Pretendard Regular, max_w=940px) 기준으로 본문 줄바꿈 결과를 계산한다."""
+    clean = " ".join(re.sub(r"\[\[([^\]]+)\]\]|\{\{([^\}]+)\}\}", lambda m: m.group(1) or m.group(2), text or "").split())
+    if not clean:
+        return []
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        font_candidates = [
+            Path(__file__).resolve().parent.parent / "assets" / "fonts" / "Pretendard-Regular.ttf",
+            Path(r"C:\Windows\Fonts\malgun.ttf"),
+        ]
+        font_path = next((p for p in font_candidates if p.exists()), None)
+        if font_path is not None:
+            font = ImageFont.truetype(str(font_path), 35)
+            draw = ImageDraw.Draw(Image.new("RGB", (1080, 200)))
+            max_w = 940
+            lines: list[str] = []
+            cur = ""
+            for w in clean.split(" "):
+                cand = f"{cur} {w}".strip() if cur else w
+                if draw.textlength(cand, font=font) <= max_w:
+                    cur = cand
+                else:
+                    if cur:
+                        lines.append(cur)
+                    cur = w
+            if cur:
+                lines.append(cur)
+            return lines
+    except Exception:
+        pass
+    # 폰트 미가용 시 폭 가중치 기반 폴백 (한 줄 ≈ 28.0 한글 단위)
+    def _w_units(s: str) -> float:
+        u = 0.0
+        for ch in s:
+            if ch == " ":
+                u += 0.32
+            elif ord(ch) < 128:
+                u += 0.58
+            else:
+                u += 1.0
+        return u
+
+    lines = []
+    cur = ""
+    for w in clean.split(" "):
+        cand = f"{cur} {w}".strip() if cur else w
+        if _w_units(cand) <= 28.0:
+            cur = cand
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
 def audit_editorial_quality(bible: dict) -> list[str]:
     """편집국장 최종 팩트 검수: (1) 필수 팩트/키워드 누락, (2) 2번 카드 떡밥 회수, (3) Alt-Text 사진 묘사 금지 검사."""
     issues: list[str] = []
@@ -372,8 +461,26 @@ def audit_editorial_quality(bible: dict) -> list[str]:
     if cause_tokens and not any(tok in slide2_text for tok in cause_tokens[:8]):
         issues.append("2번 카드에서 표지 질문에 대한 핵심 원인/정답(Hook-Payoff)이 즉시 회수되지 않음")
 
-    # 4) 사족 감상 카드 금지 (새로운 팩트 없이 추상적 홍보/감상 문구로만 채운 카드 차단)
-    filler_phrases = (
+    # 4) 속 빈 AI 상투어(클리셰) 및 사족 감상 카드 전면 금지
+    ai_cliche_phrases = (
+        "시선을 사로잡",
+        "빛나는 존재감",
+        "존재감 증명",
+        "존재감을 증명",
+        "특색 있는",
+        "완성도 높은 무대",
+        "뜨거운 호응",
+        "앞으로의 행보",
+        "기대됩니다",
+        "면모 입증",
+        "면모를 입증",
+        "대세 아이돌",
+        "독보적인 분위기",
+        "독보적인 비주얼",
+        "매력을 발산",
+        "감탄을 자아내",
+        "고스란히 전달",
+        "열기를 고스란히",
         "긴장감을 생생하게",
         "공감을 자아낼",
         "큰 웃음을 선사",
@@ -384,10 +491,11 @@ def audit_editorial_quality(bible: dict) -> list[str]:
     )
     for sl in body_slides:
         txt = f"{sl.get('headline', '')} {sl.get('subtext', '')}"
-        has_quote = ('"' in txt or "“" in txt)
-        has_digit = bool(re.search(r"\d", txt))
-        if any(fp in txt for fp in filler_phrases) and not has_quote and not has_digit:
-            issues.append(f"카드 {sl.get('index')}번이 구체적 팩트/대사 없이 추상적 감상·홍보 문구(사족)로 채워짐")
+        hit_cliches = [cp for cp in ai_cliche_phrases if cp in txt]
+        if hit_cliches:
+            issues.append(
+                f"카드 {sl.get('index')}번 속 빈 AI 상투어(클리셰) 금지('{', '.join(hit_cliches)}') — 구체적 팩트나 의상·소품·무대 디테일로 교체하세요"
+            )
 
     # 5) 인용구 발언자 100% 팩트체크 (발언자 뒤바뀜 차단)
     sp_quotes = mf.get("speaker_quotes") or []
@@ -430,7 +538,7 @@ def audit_editorial_quality(bible: dict) -> list[str]:
     elif len(sched_indices) == 1 and len(body_slides) >= 2 and sched_indices[0] != body_slides[-1].get("index"):
         issues.append(f"방송·발매 일시 안내({sched_indices[0]}번)는 마지막 본문 카드({body_slides[-1].get('index')}번)에만 배치하세요")
 
-    # 7) 표지 스포일러 금지 & 호기심 훅(Curiosity Gap) & 카피 길이 압축 검사 (3장 이상 캐러셀)
+    # 7) 표지 핵심 주어+사건 필수 포함 & 스포일러 금지 & 카피 길이 압축 검사
     cover_hl = str(slides[0].get("headline") or "")
     for sp_w in ("사실무근", "전면 부인", "단순 해프닝", "해프닝으로", "결혼설 부인", "열애설 부인", "결국 해프닝"):
         if sp_w in cover_hl:
@@ -439,11 +547,45 @@ def audit_editorial_quality(bible: dict) -> list[str]:
             )
             break
 
+    # 표지에 핵심 주어(인물명·그룹명·브랜드명·작품명) 필수 포함 및 커뮤니티 추상 드립 단독 사용 차단
+    cover_banned_drips = ("미녀의 축복", "레전드 갱신", "끊이지 않는 순간", "비주얼 폭발", "미모 실화")
+    if any(bd in cover_hl for bd in cover_banned_drips):
+        issues.append(
+            f"1번 표지 제목('{cover_hl}')에 추상적 감탄사·커뮤니티 드립이 사용됨 — 반드시 '핵심 고유명사(인물·그룹명) + 핵심 사건'으로 작성하세요"
+        )
+    subject_candidates = [
+        str(k).strip() for k in (bible.get("_subject_candidates") or mf.get("required_keywords") or [])
+        if len(str(k).strip()) >= 2
+    ]
+    if subject_candidates and not any(sc in cover_hl for sc in subject_candidates):
+        issues.append(
+            f"1번 표지 제목('{cover_hl}')에 핵심 주어({', '.join(subject_candidates[:3])})가 누락됨 — 표지에 반드시 인물/그룹/작품명과 핵심 사건을 넣으세요"
+        )
+
     cover_lines = [ln.strip() for ln in cover_hl.splitlines() if ln.strip()]
     if len(cover_lines) > 3 or any(len(ln) > 16 for ln in cover_lines):
         issues.append(
             f"1번 표지 제목이 너무 깁니다({cover_lines}) — 수식어·직함을 덜어내고 한 줄당 공백 포함 10~12자 이내, 기본 2줄(불가피 시 최대 3줄)로 강하게 압축하세요"
         )
+
+    # 8) 본문(subtext) 3줄 완결 및 마지막 줄 단어 1~2개 고립(Orphan) 방지 검사
+    for sl in body_slides:
+        sub_raw = str(sl.get("subtext") or "").strip()
+        if not sub_raw:
+            continue
+        sub_clean = " ".join(sub_raw.split())
+        wrapped = _measure_body_lines_for_audit(sub_clean)
+        if len(wrapped) > 3:
+            last_ln = wrapped[-1].strip()
+            last_words = len(last_ln.split())
+            if last_words <= 2 or len(last_ln) <= 10:
+                issues.append(
+                    f"카드 {sl.get('index')}번 본문 마지막 줄 고립('{last_ln}') 발생 — 현재 {len(sub_clean)}자({len(wrapped)}줄)입니다. 공백 포함 65~75자 이내 3줄로 문장을 다듬어 완결하세요"
+                )
+            else:
+                issues.append(
+                    f"카드 {sl.get('index')}번 본문이 {len(wrapped)}줄({len(sub_clean)}자)로 너무 깁니다 — 공백 포함 65~75자 이내 3줄로 압축하세요"
+                )
 
     return issues
 
@@ -618,6 +760,8 @@ def build_bible(
             if VIRAL_DISCLAIMER not in cap:
                 bible["caption"] = f"{cap}\n\n{VIRAL_DISCLAIMER}".strip()
 
+            if main_protagonists:
+                bible["_subject_candidates"] = list(main_protagonists)
             _enforce_magazine_structure(bible, cards=cards)
             render_cfg = bible["render"]
             render_cfg["footer_source_label"] = "AI 일러스트 재구성"
@@ -667,15 +811,24 @@ def build_bible(
         sources_list = raw.get("sources", [])
         unique_outlets = []
         for s in sources_list:
-            ol = (s.get("outlet") or "").strip()
-            if ol and ol not in unique_outlets:
-                unique_outlets.append(ol)
+            ol = _sanitize_outlet_label(s.get("outlet") or "")
+            if ol:
+                s["outlet"] = ol
+                if ol not in unique_outlets:
+                    unique_outlets.append(ol)
+            else:
+                s["outlet"] = "언론사"
         lead_outlet = unique_outlets[0] if unique_outlets else "언론사"
         other_cnt = max(0, len(unique_outlets) - 1)
         ref_line = f"참고: {lead_outlet} 외 {other_cnt}곳 보도" if other_cnt > 0 else f"참고: {lead_outlet} 보도"
         needed_photos = max(1, cards)
         manifest_path_str = str(raw.get("photo_manifest_path") or "").strip()
-        manifest_path = Path(manifest_path_str) if manifest_path_str else (SKILL_DIR / "work" / "photo_manifest.json")
+        if manifest_path_str:
+            manifest_path = Path(manifest_path_str)
+        elif (raw_sources_path.parent / "photo_manifest.json").exists():
+            manifest_path = raw_sources_path.parent / "photo_manifest.json"
+        else:
+            manifest_path = SKILL_DIR / "work" / "photo_manifest.json"
         manifest = None
         main_protagonists: List[str] = []
         supporting_people: List[str] = []
@@ -692,10 +845,21 @@ def build_bible(
                 and int(p.get("cover_score", 0)) >= 8
             ]
             if len(cover_qualified) == 0:
-                raise RuntimeError(
-                    "[제작 중단] 진짜 주인공이 선명하게 나온 표지 자격(cover_eligible=true, cover_score >= 8, 1.8배 이하 확대) 보도사진이 0장입니다. "
-                    "조연 단독 컷·고개 숙인 정수리·저해상도 캡처로는 표지를 제작할 수 없으므로, 주인공이 선명한 고화질 기사를 추가해 주세요."
-                )
+                cover_qualified = [
+                    p for p in photo_slots
+                    if not p.get("is_supporting_only", False)
+                    and int(p.get("cover_score", 0)) >= 6
+                ]
+                if cover_qualified:
+                    print(
+                        "  [안내] 4:5 풀블리드(8점↑) 표지 사진이 없어 최고 점수 공식 보도사진("
+                        f"{cover_qualified[0].get('photo_id', 'P01')}, score={cover_qualified[0].get('cover_score')})으로 표지를 구성합니다."
+                    )
+                else:
+                    raise RuntimeError(
+                        "[제작 중단] 진짜 주인공이 선명하게 나온 표지 자격(cover_eligible=true, cover_score >= 8, 1.8배 이하 확대) 보도사진이 0장입니다. "
+                        "조연 단독 컷·고개 숙인 정수리·저해상도 캡처로는 표지를 제작할 수 없으므로, 주인공이 선명한 고화질 기사를 추가해 주세요."
+                    )
             min_needed = 1 if cards <= 2 else 3
             if len(photo_slots) < min_needed:
                 raise RuntimeError(
@@ -761,7 +925,7 @@ def build_bible(
             mid_desc = (
                 f"- **2~{cards - 1}장 ({n_mid}장, 본문 보도사진 카드)**: `\"layout\": \"magazine_body\"`, `\"number\": \"01\"`~`\"{n_mid:02d}\"`, "
                 f"`\"editorial_label\"`(예: `\"01 · ISSUE\"`, `\"02 · CRISIS\"`, `\"03 · CHEMISTRY\"`, `\"04 · POINT\"`), "
-                f"headline(18자 내외 뉴스 포인트 소제목) + subtext(**반드시 2~3줄 이내, 75~95자**, 구체적 팩트 + 직접 인용구 `\"...\"`, `-했습니다`). "
+                f"headline(18자 내외 뉴스 포인트 소제목) + subtext(**반드시 3줄 이내 완결, 공백 포함 65~75자 이내**, 구체적 팩트 + 직접 인용구 `\"...\"`, `-했습니다`, 4줄째에 단어 1~2개만 남지 않도록 문장을 다듬어 3줄로 끝낼 것). "
                 f"사진 묘사(옷·자세·표정·옆모습·응시 등)는 절대 금지합니다.\n"
                 if n_mid > 0 else ""
             )
@@ -802,19 +966,25 @@ def build_bible(
 {json.dumps(photo_catalog, ensure_ascii=False, indent=2)}
 [팩트 시트]: {json.dumps(fact_sheet, ensure_ascii=False)}
 
-[프로 에디터 4대 절대 원칙]
-1. **사진 묘사 절대 금지 (Zero Alt-Text Rule)**:
-   - `scene_desc`는 적합한 사진을 고르기 위한 참고용일 뿐, **절대 본문이나 소제목에 옮겨 적지 마세요.**
-   - 옷차림("짙은 재킷을 입은"), 자세("쪼그려 앉아", "턱에 괸 채", "고개를 숙여"), 표정·시선("어딘가를 응시하는 옆모습", "환하게 웃고 있습니다"), 머리 모양("묶음 머리를 한") 등 사진만 봐도 아는 시각 묘사를 쓰면 즉시 불합격 처리됩니다.
-2. **표지 카피 길이 압축 & 스포일러 금지 → 2번 카드 즉시 회수 (Curiosity Gap -> Hook-Payoff)**:
-   - **표지 제목 카피 압축 (매거진 스타일)**: 기사 원문 제목을 그대로 쓰지 말고, **한 줄당 공백 포함 10~12자 이내, 기본 2줄 구성(고유명사 등으로 불가피할 경우 최대 3줄)**으로 핵심만 강하게 압축하세요. 수식어나 직함은 과감히 덜어내고(예: `"브랜드 컨설턴트 노희영의 새로운 도전"` → `"노희영의 새로운 도전"`) 시선이 바로 꽂히게 작성하세요.
-   - 1번 표지 제목에는 **"사실무근", "부인", "해프닝", "아니었다"** 같은 기사의 최종 결론을 미리 적지 마세요! 독자가 다음 장으로 넘기도록 **사건의 발단 + 궁금증** (예: `"정유미 왼손 약지 반지\\n결혼설에 대한 입장은?"`)을 던지세요.
-   - 그리고 **2번 카드**에서 즉시 결론(`"사실무근"` 등)과 핵심 원인·공식 입장을 시원하게 밝히세요.
+[프로 에디터 절대 원칙]
+0. **단일 주제 잠금 & 이질적 내용 폐기 & 유연한 분량 유지 (Single-Topic & No-Padding Rule)**:
+   - 대본을 쓰기 전에 먼저 `[기사 제목]`({raw.get('topic', '')})을 기준으로 이번 콘텐츠의 **핵심 주제(주인공 인물, 작품명, 사건)**를 하나로 확정하세요.
+   - 수집된 원문이나 팩트 시트에 핵심 주제와 무관한 다른 인물·다른 작품·다른 사건(관련 기사, 추천 글, 타인 인터뷰 등)이 포함되어 있더라도 **어느 슬라이드에도 절대 넣지 말고 과감히 버리세요.**
+   - 모든 슬라이드는 반드시 하나의 핵심 주제와 배정된 사진 속 인물에 일치하는 내용으로만 작성하세요.
+   - **분량 채우기용 억지 늘리기 금지**: 메인 기사 본문이 짧거나 구체적 팩트가 적을 경우, 슬라이드 장수를 억지로 채우기 위해 무관한 텍스트나 관련 기사 내용을 끌어오지 마세요. 내용이 적으면 실제 팩트가 완결되는 **3~4장(표지+본문+엔딩)** 등 짧고 깔끔하게 마무리하세요.
+1. **사진 묘사(기계적 Alt-Text) 금지 & 사진 위주 게시글(네이트 판 등) 작성 규칙**:
+   - `"어딘가를 응시하는 옆모습"`, `"고개를 숙여"`, `"턱에 괸 채"` 같은 기계적 Alt-Text 사진 묘사는 금지합니다.
+   - **사진 위주 짧은 게시글(네이트 판·포토 기사 등) 규칙**: 원문 텍스트가 짧은 경우 억지로 그럴듯한 평론이나 추상적 문장을 지어내지 마세요. 대신 원문에 나온 구체적 팩트(무대명, 곡명, 니트·퍼·머리띠 등 팬 반응)나 **실제 사진(`scene_desc`) 속 구체적 의상·소품·스타일링 디테일**을 짚어주며 간결하게 작성하세요. 쓸 구체적 내용이 부족하면 문장을 길게 늘리지 말고 **핵심 1줄(20~45자)**로 깔끔하게 끝내세요.
+2. **표지 '핵심 주어 + 핵심 사건' 필수 포함 & 카피 길이 압축 (Curiosity Gap -> Hook-Payoff)**:
+   - **표지 필수 규칙**: 표지 제목에는 반드시 기사의 **핵심 고유명사(인물명, 그룹명, 브랜드명, 작품명 등)**와 **핵심 내용(무엇을 했는지)**이 명확히 들어가야 합니다. 커뮤니티 특유의 추상적 드립이나 감탄사(`"미녀의 축복이 끊이지 않는 순간"`, `"레전드 갱신"`)만으로 표지를 구성하는 것을 절대 금지합니다.
+   - **표지 예시**: `"미녀의 축복이 끊이지 않는 순간"` (X) → `"르세라핌 산타걸 변신\n연말 무대 착장 화제"` (O)
+   - **표지 제목 카피 압축 (매거진 스타일)**: 기사 원문 제목을 그대로 쓰지 말고, **한 줄당 공백 포함 10~12자 이내, 기본 2줄 구성(고유명사 등으로 불가피할 경우 최대 3줄)**으로 핵심만 강하게 압축하세요.
+   - 1번 표지 제목에는 `"사실무근"`, `"부인"`, `"해프닝"` 같은 최종 결론 스포일러를 피하고, 2번 카드에서 핵심 원인·공식 입장을 즉시 회수하세요.
 3. **필수 팩트 & 직접 인용구 100% 수록**:
-   - `mandatory_facts`의 사건 원인(`cause_and_event`), 결정적 디테일(`key_detail_evidence`), 당사자 직접 인용구(`"..."`), 핵심 시점·수치를 본문(2~{cards-1}장)에 모두 담으세요.
-   - 모든 소제목은 사진 묘사가 아닌 **기사의 핵심 뉴스 포인트**로만 뽑으세요. (예: "이마 위 반창고의 정체", "앞머리를 내릴 수밖에 없었던 이유")
-4. **사족 감상 카드 금지 & 방송 일시 1회 제한 & 인용구 발언자 잠금**:
-   - 새로운 팩트 없이 *"현장의 긴장감을 생생하게 담아냈습니다"*, *"공감을 자아낼 것으로 보입니다"*, *"큰 웃음을 선사할 예정입니다"* 같은 추상적 홍보·감상 문구로만 채운 **사족 카드는 절대 금지**합니다. (구체적 에피소드가 본문 3장으로 완결되면 5장으로 깔끔하게 마무리하세요.)
+   - `mandatory_facts`의 사건 원인(`cause_and_event`), 결정적 디테일(`key_detail_evidence`), 당사자 직접 인용구(`"..."`), 핵심 시점·수치를 본문(2~{cards-1}장)에 담으세요.
+   - 모든 소제목은 텅 빈 미사여구가 아닌 **구체적 팩트·스타일링 포인트**로 뽑으세요. (예: `"빨간 니트와 퍼 디테일"`, `"루돌프 머리띠 포인트"`)
+4. **속 빈 AI 상투어(클리셰) 전면 금지 & 방송 일시 1회 제한 & 인용구 발언자 잠금**:
+   - 어느 기사에나 붙일 수 있는 추상적이고 텅 빈 상투어를 소제목과 본문에서 **전면 금지**합니다: *"시선을 사로잡는 매력"*, *"빛나는 존재감 증명"*, *"특색 있는 스타일"*, *"완성도 높은 무대"*, *"뜨거운 호응"*, *"앞으로의 행보가 기대됩니다"*, *"대세 아이돌의 면모 입증"*, *"독보적인 분위기/비주얼"*, *"매력을 발산"*, *"감탄을 자아내"*, *"고스란히 전달"* 등은 절대 사용하지 마세요.
    - **인용구 발언자 100% 팩트체크 & 가짜 인용구 금지**: 아래 `speaker_quotes`를 확인해 `발언자 + 대사`가 절대 뒤바뀌지 않게 작성하세요. 큰따옴표("...", “...”)는 **실제 인물·소속사·관계자의 직접 발언에만 사용**하며, 기자의 서술 문장(예: `"이세영은 스타랭킹 여자 랭킹 3위를 차지했다"며`)을 마치 당사자 발언처럼 큰따옴표로 묶는 가짜 인용구는 절대 금지합니다. (직접 발언이 없으면 큰따옴표 없이 담백한 서술체로 작성하세요.)
    - **방송 일시·발매일 안내 1회 제한**: 방송 일시·채널/발매일 안내는 여러 카드에 반복하지 말고 **마지막 본문 카드({cards-1}번)에 딱 1번만** 넣으세요.
    - 표지 주제와 흐름이 동떨어진 과거 사생활·결혼 TMI 등으로 억지 장수를 채우지 마세요.
@@ -879,6 +1049,8 @@ def build_bible(
             render_cfg = bible.setdefault("render", {})
             render_cfg["photo_mode"] = "press_photo"
             render_cfg["footer_source_label"] = "보도사진"
+            if main_protagonists:
+                bible["_subject_candidates"] = list(main_protagonists)
             _enforce_magazine_structure(bible, cards=cards)
             slides = bible["slides"]
             tot = len(slides)
@@ -889,7 +1061,7 @@ def build_bible(
                 bible["best_cover_photo_id"] = best_cover_ph.get("photo_id", "P01")
 
             def _apply_photo(sl_dict: dict, ph_dict: dict) -> None:
-                outlet = ph_dict.get("outlet") or lead_outlet
+                outlet = _sanitize_outlet_label(ph_dict.get("outlet") or "") or lead_outlet
                 sl_dict["visual_mode"] = "press_photo"
                 sl_dict["photo_id"] = ph_dict.get("photo_id", "")
                 sl_dict["scene_desc"] = ph_dict.get("scene_desc", "")
@@ -1069,6 +1241,8 @@ def build_bible(
                 cards = len(filtered_slides)
 
             # press_photo 모드도 최종적으로 단일 기본 테마(magazine_fullbleed) + 표지/본문/엔딩 구조 강제
+            if main_protagonists:
+                bible["_subject_candidates"] = list(main_protagonists)
             _enforce_magazine_structure(bible, cards=cards)
 
             # 민감어 초성 검열

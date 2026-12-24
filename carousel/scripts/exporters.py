@@ -7,12 +7,35 @@ import argparse
 import datetime
 import json
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
 from profile_loader import get_profile_logo_path, load_local_profile
 
 DEFAULT_OUTPUT_ROOT = Path(r"E:\인스타 카드뉴스\완성본")
+
+_OUTLET_REPORTER_RE = re.compile(
+    r"(?:선임|수석|책임|전문|객원|인턴|논설|편집|보도|취재|영상|사진)?"
+    r"(?:기자|특파원|편집인|편집장|편집국장|논설위원|대기자|리포터|에디터|PD|아나운서|앵커)"
+)
+
+
+def _sanitize_outlet_label(raw_name: str) -> str:
+    """언론사명 자리에서 기자 이름·직함(예: '이창석 선임기자(편집인)')을 제거한다."""
+    s = (raw_name or "").strip()
+    if not s:
+        return ""
+    if _OUTLET_REPORTER_RE.search(s):
+        cleaned = re.sub(
+            r"[가-힣A-Za-z·\s]{0,14}\s*" + _OUTLET_REPORTER_RE.pattern + r"(?:\s*\([^)]*\))?",
+            "",
+            s,
+        ).strip(" ·|-/,()")
+        if len(cleaned) < 2 or _OUTLET_REPORTER_RE.search(cleaned):
+            return ""
+        return cleaned
+    return s
 
 
 def safe_write_text(text: str, dst: Path) -> Path:
@@ -47,8 +70,30 @@ def export_all(bible_path: Path) -> Path:
     ev_dir = out_dir / "evidence"
     ev_dir.mkdir(parents=True, exist_ok=True)
 
+    # 0. 출처/언론사명에서 기자 이름·직함 정제
+    cleaned_sources = []
+    unique_outlets = []
+    for src in bible.get("sources", []):
+        s_copy = dict(src)
+        ol = _sanitize_outlet_label(s_copy.get("outlet") or "")
+        if ol:
+            s_copy["outlet"] = ol
+            if ol not in unique_outlets:
+                unique_outlets.append(ol)
+        else:
+            s_copy["outlet"] = "언론사"
+        cleaned_sources.append(s_copy)
+    lead_outlet = unique_outlets[0] if unique_outlets else "언론사"
+    other_cnt = max(0, len(unique_outlets) - 1)
+    clean_ref_line = f"참고: {lead_outlet} 외 {other_cnt}곳 보도" if other_cnt > 0 else f"참고: {lead_outlet} 보도"
+
     # 1. 인스타그램 캡션
     caption = bible.get("caption", "").strip()
+    if "참고:" in caption:
+        def _replace_ref(m: re.Match) -> str:
+            line = m.group(0)
+            return clean_ref_line if _OUTLET_REPORTER_RE.search(line) else line
+        caption = re.sub(r"참고:\s*[^\n]+", _replace_ref, caption)
     tags = " ".join(h if h.startswith("#") else f"#{h}" for h in bible.get("hashtags", []))
     cap_body = f"{caption}\n\n{tags}".strip() + "\n" if tags else caption + "\n"
     safe_write_text(cap_body, out_dir / "instagram_caption_ko.txt")
@@ -62,7 +107,7 @@ def export_all(bible_path: Path) -> Path:
         "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "project": f"{bible['date']}_{bible['category']}_{bible['slug']}",
         "title": bible["title"],
-        "sources": bible.get("sources", []),
+        "sources": cleaned_sources,
     }
     safe_write_text(json.dumps(sources_doc, ensure_ascii=False, indent=2), ev_dir / "sources.json")
 
@@ -78,8 +123,10 @@ def export_all(bible_path: Path) -> Path:
             "real_person_depiction": sl["visual_mode"] == "press_photo",
         }
         if sl["visual_mode"] == "press_photo":
-            entry["photo_outlet"] = sl.get("photo_outlet", "")
-            entry["photo_credit"] = sl.get("photo_credit", "")
+            clean_ol = _sanitize_outlet_label(sl.get("photo_outlet") or "") or lead_outlet
+            clean_cr = _sanitize_outlet_label(sl.get("photo_credit") or "") or f"사진 {clean_ol}"
+            entry["photo_outlet"] = clean_ol
+            entry["photo_credit"] = clean_cr
             entry["photo_url"] = sl.get("photo_url", "")
             entry["photo_source_url"] = sl.get("photo_source_url", "")
             entry["original_filename"] = sl.get("original_filename", "")
