@@ -29,6 +29,35 @@ CARD_W, CARD_H = 1080, 1350
 COVER_FONT_SIZE = 98
 COVER_MIN_FONT_SIZE = 90
 COVER_LINE_HEIGHT = 1.18
+COVER_TYPE_B_FONT_SIZE = 68
+COVER_TYPE_B_MIN_FONT_SIZE = 64
+COVER_TYPE_B_LINE_HEIGHT = 1.26
+COVER_TYPE_B_BAR_X = 68
+COVER_TYPE_B_BAR_W = 5
+COVER_TYPE_B_LINE1_X = 68
+COVER_TYPE_B_LINE1_MAX_W = 944  # x: 68 ~ 1012px (우측 여백 68px)
+COVER_TYPE_B_TEXT_X = 94
+COVER_TYPE_B_MAX_W = 918        # x: 94 ~ 1012px (우측 여백 68px)
+COVER_TYPE_B_ACCENT_MAP: Dict[str, Tuple[int, int, int, int]] = {
+    "politics": (126, 200, 255, 255),       # #7EC8FF 밝은 하늘색
+    "economy": (126, 200, 255, 255),        # #7EC8FF 밝은 하늘색
+    "entertainment": (255, 201, 71, 255),   # #FFC947 골드 옐로우
+    "sports": (255, 201, 71, 255),          # #FFC947 골드 옐로우
+    "culture": (92, 225, 230, 255),         # #5CE1E6 민트 에메랄드
+    "variety": (92, 225, 230, 255),         # #5CE1E6 민트 에메랄드
+}
+COVER_TYPE_B_DEFAULT_ACCENT = (255, 201, 71, 255)  # #FFC947
+COVER_TYPE_C_FONT_SIZE = 66
+COVER_TYPE_C_LINE_HEIGHT = 1.28
+COVER_TYPE_C_QUOTE_MARK_SIZE = 110
+COVER_TYPE_C_SPEAKER_SIZE = 36
+COVER_TYPE_C_SPEAKER_GAP = 28
+COVER_TYPE_C_X = 68
+COVER_TYPE_D_BADGE_X = 68
+COVER_TYPE_D_BADGE_Y = 68
+COVER_TYPE_D_BADGE_FONT_SIZE = 34
+COVER_TYPE_D_URGENT_BG = (230, 57, 70, 255)        # #E63946 (속보/단독)
+COVER_TYPE_D_DARK_TEXT = (14, 18, 28, 255)         # 짙은 남색/검정
 BODY_TITLE_FONT_SIZE = 50
 BODY_TEXT_FONT_SIZE = 35
 BODY_LINE_HEIGHT = 1.48
@@ -200,21 +229,30 @@ def _load_slide_background_with_mode(
                                 f"크롭폭={cw:.0f}px, 확대={sc:.2f}x (기준: 590px↑, 1.85x↓)"
                             )
                     else:
-                        sc, cw, ok = face_guard.compute_upscale_check(pw, ph, CARD_W // 2, CARD_H, max_upscale=1.8, min_crop_w=300)
+                        is_cov_split = (slide.get("layout") == "magazine_cover") or (int(slide.get("index", 0)) == 1)
+                        sc, cw, ok = face_guard.compute_upscale_check(
+                            pw, ph, CARD_W // 2, CARD_H,
+                            max_upscale=2.8 if is_cov_split else 1.8,
+                            min_crop_w=200 if is_cov_split else 300,
+                        )
                         if not ok:
                             raise RuntimeError(
                                 f"[화질/확대 배율 위반] 슬라이드 {slide.get('index')}번 좌우분할 {p_idx}('{sp_path.name}', {pw}x{ph}) "
-                                f"확대={sc:.2f}x (기준: 1.8x↓)"
+                                f"확대={sc:.2f}x (기준: {2.8 if is_cov_split else 1.8}x↓)"
                             )
             canvas = face_guard.render_split_pair_4x5(s1.convert("RGB"), s2.convert("RGB"), split_mode=split_mode)
         return canvas, "split", CARD_H
 
-    if len(resolved) == 1:
+    # 1.2 [모서리 미세 워터마크 자동 크롭] 풀블리드 단독 사진은 하단 6% 미세 트리밍으로 모서리 로고 제거
+    if len(resolved) == 1 and not is_ending_slide:
         with Image.open(resolved[0]) as src:
             rgb = face_guard.auto_trim_borders(src.convert("RGB"))
-            if not is_ending_slide:
+            if rgb.height >= 400:
+                crop_bottom = int(round(rgb.height * 0.94))
+                rgb = rgb.crop((0, 0, rgb.width, crop_bottom))
+            if rgb.width < 600:
                 sc, cw, ok = face_guard.compute_upscale_check(rgb.width, rgb.height, CARD_W, CARD_H, max_upscale=1.8, min_crop_w=600)
-                if not ok and rgb.width < 600:
+                if not ok:
                     raise RuntimeError(
                         f"[화질/확대 배율 위반] 슬라이드 {slide.get('index')}번('{resolved[0].name}', {rgb.width}x{rgb.height})은 "
                         f"가로 해상도 600px 미만({rgb.width}px)으로 단독 4:5 풀블리드가 불가합니다."
@@ -525,15 +563,55 @@ def _render_cover(
     bg, _, _ = _load_slide_background_with_mode(
         slide, base_dir, fallback_idx=0, card_w=CARD_W, card_h=CARD_H
     )
+    if str(bible.get("editorial_mode") or "").lower() == "tribute":
+        from PIL import ImageEnhance
+        bg = ImageEnhance.Contrast(bg.convert("L")).enhance(1.12).convert("RGBA")
+
+    cover_type = str(
+        slide.get("cover_type")
+        or (bible.get("render") or {}).get("cover_type")
+        or "type_a"
+    ).strip().lower()
+    if cover_type == "type_b":
+        return _render_cover_type_b(bg, slide, bible, mg_path, cfg)
+    if cover_type == "type_c":
+        return _render_cover_type_c(bg, slide, bible, mg_path, cfg)
+    if cover_type == "type_d":
+        return _render_cover_type_d(bg, slide, bible, mg_path, cfg)
 
     pad_x = 64
     max_w = CARD_W - pad_x * 2  # x: 64 ~ 1016px (952px)
 
-    # 제목 (Pretendard ExtraBold) — 98px 고정 (자동 축소 없음, 어절 단위 최대 3줄 줄바꿈)
+    # 제목 (Pretendard ExtraBold) — A타입 무조건 2줄 이내 고정 (3줄 금지)
     measure_draw = ImageDraw.Draw(bg)
-    title_text = _strip_markup(slide.get("headline") or bible.get("title") or "")
-    f_title = _load_pretendard("ExtraBold", COVER_FONT_SIZE)
-    lines = _wrap_lines(measure_draw, title_text, f_title, max_w, max_lines=3)
+    title_text = _strip_markup(slide.get("headline") or bible.get("title") or "").strip()
+    explicit_lines = [ln.strip() for ln in title_text.splitlines() if ln.strip()]
+    if len(explicit_lines) > 2:
+        # 3줄 이상이 들어온 경우에도 A타입은 반드시 2줄로 병합
+        title_text = f"{explicit_lines[0]}\n{' '.join(explicit_lines[1:])}"
+    elif len(explicit_lines) == 2:
+        title_text = f"{explicit_lines[0]}\n{explicit_lines[1]}"
+
+    font_size = COVER_FONT_SIZE
+    f_title = _load_pretendard("ExtraBold", font_size)
+    while font_size >= 76:
+        f_title = _load_pretendard("ExtraBold", font_size)
+        raw_split = [ln.strip() for ln in title_text.splitlines() if ln.strip()]
+        if len(raw_split) == 2:
+            if (
+                measure_draw.textlength(raw_split[0], font=f_title) <= max_w
+                and measure_draw.textlength(raw_split[1], font=f_title) <= max_w
+            ):
+                lines = raw_split
+                break
+        else:
+            wrapped = _wrap_lines(measure_draw, title_text, f_title, max_w, max_lines=None)
+            if len(wrapped) <= 2:
+                lines = wrapped
+                break
+        font_size -= 2
+    else:
+        lines = _wrap_lines(measure_draw, title_text, f_title, max_w, max_lines=2)
 
     line_step = int(round(f_title.size * COVER_LINE_HEIGHT))
     title_block_h = len(lines) * line_step - (line_step - f_title.size)
@@ -542,14 +620,9 @@ def _render_cover(
     title_bottom = 1170
     title_top = title_bottom - title_block_h
 
-    # 제목이 3줄 이상일 경우 하단 어두운 그라데이션을 위로 자동 확장하여 가독성 유지
-    if len(lines) >= 3:
-        desired_start_y = title_top - 240
-        grad_start_ratio = min(0.58, max(0.38, desired_start_y / CARD_H))
-        grad_max_alpha = 230
-    else:
-        grad_start_ratio = 0.55
-        grad_max_alpha = 225
+    # A타입은 항상 2줄 이내이므로 기본 하단 그라데이션 유지
+    grad_start_ratio = 0.55
+    grad_max_alpha = 225
 
     canvas = _apply_bottom_gradient(bg, start_ratio=grad_start_ratio, max_alpha=grad_max_alpha)
     canvas = _apply_subtle_top_scrim(canvas, height=130, max_alpha=90)
@@ -565,6 +638,264 @@ def _render_cover(
     # 맨 아래 대칭 바
     left_label, right_label = _resolve_footer_labels(slide, bible, cfg)
     _draw_symmetry_footer(canvas, mg_path, left_label, right_label, center_y=footer_y, pad_x=pad_x)
+
+    return canvas.convert("RGB")
+
+
+def _render_cover_type_b(
+    bg: Image.Image,
+    slide: dict,
+    bible: dict,
+    mg_path: Path,
+    cfg: dict,
+) -> Image.Image:
+    """타입 B 표지 카드 (3줄 브리핑형: 1줄 분야별 포인트 색상 x=68, 2~3줄 흰색 x=94 + 세로선 포인트, 1080x1350 4:5 고정)."""
+    measure_draw = ImageDraw.Draw(bg)
+    title_text = _strip_markup(slide.get("headline") or bible.get("title") or "")
+    raw_lines = [ln.strip() for ln in title_text.splitlines() if ln.strip()]
+
+    # 기본 Pretendard Bold 68px 유지, 가로 최대폭(1줄 944px / 2~3줄 918px) 초과 시에만 64~66px 범위로 최소 조절 (64px 하한 고정)
+    lines = raw_lines[:3]
+    font_size = COVER_TYPE_B_FONT_SIZE
+    f_title = _load_pretendard("Bold", font_size)
+    while font_size > COVER_TYPE_B_MIN_FONT_SIZE and lines:
+        fits = True
+        for i_ln, ln in enumerate(lines):
+            max_w = COVER_TYPE_B_LINE1_MAX_W if i_ln == 0 else COVER_TYPE_B_MAX_W
+            if measure_draw.textlength(ln, font=f_title) > max_w:
+                fits = False
+                break
+        if fits:
+            break
+        font_size = max(COVER_TYPE_B_MIN_FONT_SIZE, font_size - 2)
+        f_title = _load_pretendard("Bold", font_size)
+    print(f"[TYPE_B] 적용된 폰트 크기: {font_size}px")
+
+    line_step = int(round(f_title.size * COVER_TYPE_B_LINE_HEIGHT))
+    title_block_h = (len(lines) * line_step - (line_step - f_title.size)) if lines else 0
+
+    footer_y = 1265
+    title_bottom = 1164
+    title_top = title_bottom - title_block_h
+
+    desired_start_y = title_top - 260
+    grad_start_ratio = min(0.54, max(0.36, desired_start_y / CARD_H))
+    canvas = _apply_bottom_gradient(bg, start_ratio=grad_start_ratio, max_alpha=232)
+    canvas = _apply_subtle_top_scrim(canvas, height=130, max_alpha=90)
+
+    # 우측 상단 사진 출처 표기 (type_a 동일)
+    _draw_top_right_credit(canvas, slide)
+
+    # 분야별 첫 줄 자동 포인트 색상
+    cat_key = str(bible.get("category") or "").strip().lower()
+    line1_color = COVER_TYPE_B_ACCENT_MAP.get(cat_key, COVER_TYPE_B_DEFAULT_ACCENT)
+
+    # 1줄(x=68, 분야별 포인트 색상) / 2~3줄(x=94, 순백색 #FFFFFF + highlight_phrase 딱 1곳 포인트 컬러 강조)
+    hl_phrase = _strip_markup(str(slide.get("highlight_phrase") or bible.get("highlight_phrase") or "")).strip()
+    if len(hl_phrase) < 2 or len(hl_phrase) > 8:
+        hl_phrase = ""
+    hl_used = False
+    draw_measure = ImageDraw.Draw(canvas)
+
+    cy = title_top
+    for i_ln, ln in enumerate(lines):
+        tx = COVER_TYPE_B_LINE1_X if i_ln == 0 else COVER_TYPE_B_TEXT_X
+        if i_ln == 0:
+            _draw_shadow_text(
+                canvas,
+                (tx, cy),
+                ln,
+                f_title,
+                line1_color,
+                shadow_offset=(0, 3),
+                shadow_blur=8,
+                shadow_alpha=160,
+            )
+        elif hl_phrase and not hl_used and hl_phrase in ln:
+            idx_h = ln.find(hl_phrase)
+            pre = ln[:idx_h]
+            mid = ln[idx_h:idx_h + len(hl_phrase)]
+            post = ln[idx_h + len(hl_phrase):]
+            cur_x = float(tx)
+            for seg_text, seg_col in ((pre, WHITE), (mid, line1_color), (post, WHITE)):
+                if not seg_text:
+                    continue
+                _draw_shadow_text(
+                    canvas,
+                    (cur_x, cy),
+                    seg_text,
+                    f_title,
+                    seg_col,
+                    shadow_offset=(0, 3),
+                    shadow_blur=8,
+                    shadow_alpha=160,
+                )
+                cur_x += draw_measure.textlength(seg_text, font=f_title)
+            hl_used = True
+            print(f"[TYPE_B 하이라이트] {i_ln + 1}줄 부분 강조 적용: '{mid}'")
+        else:
+            _draw_shadow_text(
+                canvas,
+                (tx, cy),
+                ln,
+                f_title,
+                WHITE,
+                shadow_offset=(0, 3),
+                shadow_blur=8,
+                shadow_alpha=160,
+            )
+        cy += line_step
+
+    # 왼쪽 흰색 세로선 포인트 (x=68px, 두께 5px, 2번째 줄 시작 ~ 3번째 줄 끝)
+    if len(lines) >= 2:
+        draw = ImageDraw.Draw(canvas)
+        line2_y = title_top + line_step
+        last_y = title_top + (len(lines) - 1) * line_step
+        line2_bbox = draw.textbbox((COVER_TYPE_B_TEXT_X, line2_y), lines[1], font=f_title)
+        last_bbox = draw.textbbox((COVER_TYPE_B_TEXT_X, last_y), lines[-1], font=f_title)
+        bar_top = line2_bbox[1]
+        bar_bottom = last_bbox[3]
+        draw.rectangle(
+            [COVER_TYPE_B_BAR_X, bar_top, COVER_TYPE_B_BAR_X + COVER_TYPE_B_BAR_W - 1, bar_bottom],
+            fill=WHITE,
+        )
+
+    # 맨 아래 대칭 점선 바 (type_a 동일)
+    left_label, right_label = _resolve_footer_labels(slide, bible, cfg)
+    _draw_symmetry_footer(canvas, mg_path, left_label, right_label, center_y=footer_y, pad_x=64)
+
+    return canvas.convert("RGB")
+
+
+def _render_cover_type_c(
+    bg: Image.Image,
+    slide: dict,
+    bible: dict,
+    mg_path: Path,
+    cfg: dict,
+) -> Image.Image:
+    """타입 C 표지 카드 (인용구/발언형: 여는 따옴표 110px + 66px 고정 흰색 발언 2~3줄 + 발언자 36px, 1080x1350 4:5 고정)."""
+    title_text = _strip_markup(slide.get("headline") or bible.get("title") or "")
+    lines = [ln.strip().strip('"\'“”') for ln in title_text.splitlines() if ln.strip()][:3]
+    speaker_raw = _strip_markup(str(slide.get("quote_speaker") or bible.get("quote_speaker") or "")).strip()
+
+    f_quote = _load_pretendard("Bold", COVER_TYPE_C_FONT_SIZE)
+    f_qmark = _load_pretendard("ExtraBold", COVER_TYPE_C_QUOTE_MARK_SIZE)
+    f_speaker = _load_pretendard("SemiBold", COVER_TYPE_C_SPEAKER_SIZE)
+    print(f"[TYPE_C] 적용된 폰트 크기: {COVER_TYPE_C_FONT_SIZE}px | 발언자: {speaker_raw or '(없음)'}")
+
+    cat_key = str(bible.get("category") or "").strip().lower()
+    accent_color = COVER_TYPE_B_ACCENT_MAP.get(cat_key, COVER_TYPE_B_DEFAULT_ACCENT)
+
+    line_step = int(round(f_quote.size * COVER_TYPE_C_LINE_HEIGHT))
+    quote_block_h = (len(lines) * line_step - (line_step - f_quote.size)) if lines else 0
+    speaker_h = f_speaker.size if speaker_raw else 0
+    speaker_total_h = (COVER_TYPE_C_SPEAKER_GAP + speaker_h) if speaker_raw else 0
+
+    footer_y = 1265
+    block_bottom = 1164
+    quote_top = block_bottom - speaker_total_h - quote_block_h
+    qmark_top = quote_top - int(COVER_TYPE_C_QUOTE_MARK_SIZE * 0.78)
+
+    desired_start_y = qmark_top - 220
+    grad_start_ratio = min(0.54, max(0.32, desired_start_y / CARD_H))
+    canvas = _apply_bottom_gradient(bg, start_ratio=grad_start_ratio, max_alpha=235)
+    canvas = _apply_subtle_top_scrim(canvas, height=130, max_alpha=90)
+
+    # 우측 상단 사진 출처 표기
+    _draw_top_right_credit(canvas, slide)
+
+    # 여는 따옴표(“) — 분야별 포인트 컬러, 약 110px
+    _draw_shadow_text(
+        canvas,
+        (COVER_TYPE_C_X - 4, qmark_top),
+        "“",
+        f_qmark,
+        accent_color,
+        shadow_offset=(0, 3),
+        shadow_blur=8,
+        shadow_alpha=155,
+    )
+
+    # 본문 발언 — Pretendard Bold 66px 고정, 순백색 #FFFFFF, 왼쪽 정렬(x=68px)
+    cy = quote_top
+    for ln in lines:
+        _draw_shadow_text(
+            canvas,
+            (COVER_TYPE_C_X, cy),
+            ln,
+            f_quote,
+            WHITE,
+            shadow_offset=(0, 3),
+            shadow_blur=8,
+            shadow_alpha=165,
+        )
+        cy += line_step
+
+    # 발언자 표기 — 발언 바로 아래 28px 간격, Pretendard SemiBold 36px, 분야별 포인트 컬러
+    if speaker_raw:
+        sp_label = speaker_raw if speaker_raw.startswith("—") else f"— {speaker_raw}"
+        sp_y = quote_top + quote_block_h + COVER_TYPE_C_SPEAKER_GAP
+        _draw_shadow_text(
+            canvas,
+            (COVER_TYPE_C_X, sp_y),
+            sp_label,
+            f_speaker,
+            accent_color,
+            shadow_offset=(0, 2),
+            shadow_blur=6,
+            shadow_alpha=150,
+        )
+
+    # 맨 아래 대칭 점선 바
+    left_label, right_label = _resolve_footer_labels(slide, bible, cfg)
+    _draw_symmetry_footer(canvas, mg_path, left_label, right_label, center_y=footer_y, pad_x=64)
+
+    return canvas.convert("RGB")
+
+
+def _render_cover_type_d(
+    bg: Image.Image,
+    slide: dict,
+    bible: dict,
+    mg_path: Path,
+    cfg: dict,
+) -> Image.Image:
+    """타입 D 표지 카드 (속보/수치 배지형: B타입 3줄 레이아웃 그대로 + 좌상단 둥근 미니 배지, 1080x1350 4:5 고정)."""
+    base_rgb = _render_cover_type_b(bg, slide, bible, mg_path, cfg)
+    canvas = base_rgb.convert("RGBA")
+
+    raw_badge = _strip_markup(str(slide.get("badge_text") or bible.get("badge_text") or "")).strip()
+    if not raw_badge:
+        raw_badge = "속보"
+    badge_text = raw_badge[:8].strip()
+
+    cat_key = str(bible.get("category") or "").strip().lower()
+    accent_color = COVER_TYPE_B_ACCENT_MAP.get(cat_key, COVER_TYPE_B_DEFAULT_ACCENT)
+    is_urgent = any(k in badge_text for k in ("속보", "단독"))
+    bg_color = COVER_TYPE_D_URGENT_BG if is_urgent else accent_color
+    fg_color = WHITE if is_urgent else COVER_TYPE_D_DARK_TEXT
+
+    f_badge = _load_pretendard("Bold", COVER_TYPE_D_BADGE_FONT_SIZE)
+    draw = ImageDraw.Draw(canvas)
+    tb = draw.textbbox((0, 0), badge_text, font=f_badge)
+    tw = tb[2] - tb[0]
+    th = tb[3] - tb[1]
+    pad_x, pad_y = 22, 12
+    bx0, by0 = COVER_TYPE_D_BADGE_X, COVER_TYPE_D_BADGE_Y
+    bx1, by1 = bx0 + tw + pad_x * 2, by0 + th + pad_y * 2
+
+    # 은은한 배지 그림자
+    sh_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    sd = ImageDraw.Draw(sh_layer)
+    sd.rounded_rectangle([bx0, by0 + 3, bx1, by1 + 3], radius=12, fill=(0, 0, 0, 110))
+    sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=6))
+    canvas.alpha_composite(sh_layer)
+
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle([bx0, by0, bx1, by1], radius=12, fill=bg_color)
+    draw.text((bx0 + pad_x - tb[0], by0 + pad_y - tb[1]), badge_text, font=f_badge, fill=fg_color)
+    print(f"[TYPE_D] 배지 적용: '{badge_text}' (긴급레드={is_urgent})")
 
     return canvas.convert("RGB")
 
@@ -645,12 +976,14 @@ def _render_body(
         cy += body_step
 
     mini_sz = 36
+    safe_mini_y = max(mini_y, body_bottom + 34 + mini_sz // 2)
+    safe_mini_y = min(CARD_H - 26, safe_mini_y)
     _paste_logo_scaled(
         canvas,
         mg_path,
         target_w=mini_sz,
         target_h=mini_sz,
-        pos=(CARD_W // 2 - mini_sz // 2, mini_y - mini_sz // 2),
+        pos=(CARD_W // 2 - mini_sz // 2, safe_mini_y - mini_sz // 2),
         opacity=0.65,
     )
 
@@ -708,6 +1041,27 @@ def _render_ending(
     canvas.alpha_composite(tint)
 
     draw = ImageDraw.Draw(canvas)
+    editorial_mode = str(bible.get("editorial_mode") or "briefing").strip().lower()
+    if editorial_mode == "tribute":
+        from PIL import ImageEnhance
+        canvas = ImageEnhance.Contrast(canvas.convert("L")).enhance(1.12).convert("RGBA")
+        draw = ImageDraw.Draw(canvas)
+        f_tr_main = _load_pretendard("ExtraBold", 54)
+        f_tr_sub = _load_pretendard("Regular", 32)
+        tr_title = "삼가 고인의 명복을 빕니다"
+        tw = draw.textlength(tr_title, font=f_tr_main)
+        _draw_shadow_text(canvas, ((CARD_W - tw) / 2, 560), tr_title, f_tr_main, WHITE, shadow_offset=(0, 3), shadow_blur=10, shadow_alpha=170)
+        tr_sub = "스크린에 남긴 위대한 발자취를 기억하겠습니다."
+        tsw = draw.textlength(tr_sub, font=f_tr_sub)
+        _draw_shadow_text(canvas, ((CARD_W - tsw) / 2, 650), tr_sub, f_tr_sub, (225, 228, 236, 235), shadow_offset=(0, 2), shadow_blur=6, shadow_alpha=130)
+        source_summary = _format_source_summary(bible, slide)
+        if source_summary:
+            f_src = _load_pretendard("Light", 22)
+            sw = draw.textlength(source_summary, font=f_src)
+            _draw_shadow_text(canvas, ((CARD_W - sw) / 2, 740), source_summary, f_src, (210, 214, 224, 210), shadow_offset=(0, 1), shadow_blur=4, shadow_alpha=100)
+        bot_sz = 64
+        _paste_logo_scaled(canvas, mg_path, target_h=bot_sz, pos=((card_w - bot_sz) // 2, 1230 - bot_sz // 2), opacity=0.65)
+        return canvas.convert("RGB")
 
     # 2. 상단 마무리 문구 (y: 360 ~ 470px, 중앙 정렬, Pretendard 흰색 + 은은한 그림자)
     lead_text = _strip_markup(slide.get("ending_lead") or "").strip()

@@ -574,7 +574,9 @@ def main():
         if idx == 1:
             build_safezone_debug(img, out_dir / "debug_safezone_grid.jpg")
         role = "magazine_cover" if idx == 1 else ("magazine_ending" if (total >= 2 and idx == total) else "magazine_body")
-        print(f"  [카드 {idx}/{total}] {out_p.name} ({role}) | EXIF {dt.strftime('%Y:%m:%d %H:%M:%S')}")
+        orig_fn = sl.get("original_filename") or Path(str(sl.get("image_path") or "")).name or "(없음)"
+        outlet_nm = sl.get("photo_outlet") or "(미상)"
+        print(f"  [카드 {idx}/{total}] {out_p.name} ({role}) | 원본={orig_fn} | 출처={outlet_nm} | EXIF {dt.strftime('%Y:%m:%d %H:%M:%S')}")
 
     print(f"[완료] 전체 {total}장 저장 위치: {out_dir}")
 

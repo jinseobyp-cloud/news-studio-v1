@@ -64,6 +64,27 @@ def resolve_output_dir(bible: dict) -> Path:
     return root / folder / "ko"
 
 
+def _sanitize_caption_storytelling(caption: str) -> str:
+    """
+    시사 매거진 편집장급 캡션 후처리 가드:
+    - '① ~: ~함' 같은 딱딱한 보고서식·개조식 번호 머리표 제거
+    - '[기·도입]' 같은 내부 구조 라벨이 출력에 섞여 나온 경우 깔끔히 제거
+    """
+    if not caption:
+        return ""
+    cleaned_lines = []
+    for raw_ln in caption.splitlines():
+        ln = raw_ln.strip()
+        # 내부 프롬프트 라벨([기·도입] 등) 제거
+        ln = re.sub(r"^\[(?:기|승|전|결)(?:[·\s/][^\]]+)?\]\s*:?\s*", "", ln)
+        # 원문자 개조식 번호(① ② ③ ④) 머리표 제거
+        ln = re.sub(r"^[①②③④⑤⑥⑦⑧⑨⑩]\s*", "", ln)
+        cleaned_lines.append(ln)
+    text = "\n".join(cleaned_lines)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 def export_all(bible_path: Path) -> Path:
     bible = json.loads(bible_path.read_text(encoding="utf-8"))
     out_dir = resolve_output_dir(bible)
@@ -87,8 +108,8 @@ def export_all(bible_path: Path) -> Path:
     other_cnt = max(0, len(unique_outlets) - 1)
     clean_ref_line = f"참고: {lead_outlet} 외 {other_cnt}곳 보도" if other_cnt > 0 else f"참고: {lead_outlet} 보도"
 
-    # 1. 인스타그램 캡션
-    caption = bible.get("caption", "").strip()
+    # 1. 인스타그램 캡션 (개조식/라벨 정제 가드 적용)
+    caption = _sanitize_caption_storytelling(bible.get("caption", "").strip())
     if "참고:" in caption:
         def _replace_ref(m: re.Match) -> str:
             line = m.group(0)
@@ -98,8 +119,11 @@ def export_all(bible_path: Path) -> Path:
     cap_body = f"{caption}\n\n{tags}".strip() + "\n" if tags else caption + "\n"
     safe_write_text(cap_body, out_dir / "instagram_caption_ko.txt")
 
-    # 2. 고정 댓글
-    pinned = bible.get("pinned_comment", "출처와 핵심 수치는 본문 마지막 장에서 다시 확인하실 수 있습니다.").strip() + "\n"
+    # 2. 고정 댓글 (줄바꿈 유지 및 뻔한 질문 방지)
+    raw_pinned = (bible.get("pinned_comment") or "").strip()
+    if not raw_pinned:
+        raw_pinned = "가장 주목되는 포인트는 무엇인가요?\n1번 vs 2번, 여러분의 선택을 댓글로 남겨주세요!"
+    pinned = raw_pinned + "\n"
     safe_write_text(pinned, out_dir / "pinned_comment_ko.txt")
 
     # 3. 출처 증빙 (evidence/sources.json)

@@ -58,6 +58,12 @@ def main() -> None:
     )
     parser.add_argument("--cards", type=int, default=0, help="카드뉴스 장수 (1~9, 미지정 시 고유 사진 수 확인 후 추천)")
     parser.add_argument(
+        "--cover-type",
+        default="type_a",
+        choices=["type_a", "type_b", "type_c", "type_d", "auto"],
+        help="표지 레이아웃 타입: type_a(기본값, 2줄) | type_b(3줄 브리핑형) | type_c(인용구/발언형) | type_d(속보/수치 배지형) | auto(기사 성격 자동 선정)",
+    )
+    parser.add_argument(
         "--output-type",
         default="all",
         choices=["all", "carousel", "reels"],
@@ -105,9 +111,10 @@ def main() -> None:
     manifest_json = work_dir / "photo_manifest.json"
     bible_json = work_dir / "news_bible.json"
 
-    # 1) 기사/이미지 수집 + 2) AI 비전 사진 감별 (속도 최적화 3대 규칙 적용)
-    TARGET_PHOTOS = 6
-    EARLY_STOP_MIN = 5
+    # 1) 기사/이미지 수집 + 2) AI 비전 사진 감별 (속도 최적화 + 1장 Fast Track 적용)
+    is_fast_single = (args.cards == 1)
+    TARGET_PHOTOS = 2 if is_fast_single else 6
+    EARLY_STOP_MIN = 1 if is_fast_single else 5
     MAX_EXTRA_OUTLETS = 2
 
     def _build_ingest_cmd(extra_flags: List[str]) -> List[str]:
@@ -121,6 +128,8 @@ def main() -> None:
             "--out",
             str(raw_json),
         ]
+        if is_fast_single:
+            cmd.append("--fast-single")
         if args.input_url.strip():
             cmd.extend(["--input-url", args.input_url.strip()])
         if args.input_text.strip():
@@ -139,58 +148,96 @@ def main() -> None:
         except Exception:
             return 0
 
+    def _fast_single_ready() -> bool:
+        if not is_fast_single or not manifest_json.exists():
+            return False
+        try:
+            doc = json.loads(manifest_json.read_text(encoding="utf-8"))
+            ap_list = doc.get("approved") or []
+            mains = [str(m).strip() for m in (doc.get("main_protagonists") or [])[:2] if str(m).strip()]
+            if len(mains) >= 2:
+                used = set()
+                for name in mains:
+                    hit = None
+                    for it in ap_list:
+                        pid = str(it.get("photo_id") or it.get("original_filename") or "")
+                        if pid in used:
+                            continue
+                        fp = [str(x) for x in (it.get("featured_people") or [])]
+                        cap_s = f"{it.get('caption', '')} {it.get('scene_desc', '')}"
+                        if any(name in x for x in fp) or name in cap_s:
+                            hit = pid
+                            break
+                    if not hit:
+                        return False
+                    used.add(hit)
+                return True
+            return len(ap_list) >= 1
+        except Exception:
+            return False
+
     t_ingest_total = 0.0
     t_audit_total = 0.0
     if args.photo_mode == "press_photo" and not manifest_json.exists():
         # 1차: 대표 기사 단독 수집(--seed-only) 또는 기본 수집(최대 3개 언론사)
         first_flags = ["--seed-only"] if args.input_url.strip() else ["--max-articles", str(1 + MAX_EXTRA_OUTLETS)]
         t_ingest_total += _run_step(_build_ingest_cmd(first_flags), CAROUSEL_DIR, "1/5 대표 기사 본문 및 보도사진 수집", "1. 수집")
+        audit_cmd_1 = [
+            py,
+            str(CAROUSEL_DIR / "scripts" / "photo_auditor.py"),
+            str(raw_json),
+            "--out",
+            str(manifest_json),
+            "--target-photos",
+            str(TARGET_PHOTOS),
+        ]
+        if is_fast_single:
+            audit_cmd_1.append("--fast-single")
         t_audit_total += _run_step(
-            [
-                py,
-                str(CAROUSEL_DIR / "scripts" / "photo_auditor.py"),
-                str(raw_json),
-                "--out",
-                str(manifest_json),
-                "--target-photos",
-                str(TARGET_PHOTOS),
-            ],
+            audit_cmd_1,
             CAROUSEL_DIR,
-            f"2/5 AI 비전 사진 감별 (목표 {TARGET_PHOTOS}장, 5장↑ 즉시 중단)",
+            f"2/5 AI 비전 병렬 사진 감별 ({'Fast Track 1장' if is_fast_single else f'목표 {TARGET_PHOTOS}장, 5장↑ 즉시 중단'})",
             "2. 사진감별",
         )
 
-        # 2차: 합격 사진이 5장 미만이고 URL 입력 모드인 경우, 최대 2개 언론사까지만 누적 재수집 + 부족분만 추가 감별
-        if args.input_url.strip() and _approved_cnt() < EARLY_STOP_MIN:
+        # 2차: 합격 사진 부족 시 URL 입력 모드인 경우, 최대 2개 언론사까지만 누적 재수집 + 부족분만 추가 감별
+        need_more = (not _fast_single_ready()) if is_fast_single else (_approved_cnt() < EARLY_STOP_MIN)
+        if args.input_url.strip() and need_more:
             for extra_idx in range(1, MAX_EXTRA_OUTLETS + 1):
+                if is_fast_single and _fast_single_ready():
+                    print(f"\n[Fast Track Early Exit] 1장 제작 필수 사진 확보 완료 -> 추가 언론사 탐색 중단")
+                    break
                 cur_cnt = _approved_cnt()
-                if cur_cnt >= EARLY_STOP_MIN:
+                if not is_fast_single and cur_cnt >= EARLY_STOP_MIN:
                     print(f"\n[Early Stop] 합격 사진 {cur_cnt}장 확보 -> 추가 언론사 탐색 중단")
                     break
-                print(f"\n[추가 탐색 {extra_idx}/{MAX_EXTRA_OUTLETS}] 합격 사진 {cur_cnt}장(<{EARLY_STOP_MIN}장) -> 부족분 보충을 위해 새 언론사 1곳 추가 수집")
+                print(f"\n[추가 탐색 {extra_idx}/{MAX_EXTRA_OUTLETS}] 합격 사진 {cur_cnt}장 -> 부족분 보충을 위해 새 언론사 1곳 추가 수집")
                 t_ingest_total += _run_step(
                     _build_ingest_cmd(["--append", "--max-articles", str(1 + extra_idx)]),
                     CAROUSEL_DIR,
                     f"1-{extra_idx}/5 추가 언론사 1곳 누적 수집",
                     "1. 수집(누적)",
                 )
+                audit_cmd_n = [
+                    py,
+                    str(CAROUSEL_DIR / "scripts" / "photo_auditor.py"),
+                    str(raw_json),
+                    "--out",
+                    str(manifest_json),
+                    "--target-photos",
+                    str(TARGET_PHOTOS),
+                    "--existing-manifest",
+                    str(manifest_json),
+                ]
+                if is_fast_single:
+                    audit_cmd_n.append("--fast-single")
                 t_audit_total += _run_step(
-                    [
-                        py,
-                        str(CAROUSEL_DIR / "scripts" / "photo_auditor.py"),
-                        str(raw_json),
-                        "--out",
-                        str(manifest_json),
-                        "--target-photos",
-                        str(TARGET_PHOTOS),
-                        "--existing-manifest",
-                        str(manifest_json),
-                    ],
+                    audit_cmd_n,
                     CAROUSEL_DIR,
-                    f"2-{extra_idx}/5 부족분만 AI 비전 추가 감별 (기존 {cur_cnt}장 유지)",
+                    f"2-{extra_idx}/5 부족분만 AI 비전 병렬 추가 감별 (기존 {cur_cnt}장 유지)",
                     "2. 사진감별(누적)",
                 )
-            if _approved_cnt() < EARLY_STOP_MIN:
+            if not is_fast_single and _approved_cnt() < EARLY_STOP_MIN:
                 print(f"\n[유연 분량 전환] 최대 {MAX_EXTRA_OUTLETS}개 언론사 재수집 완료 (확보 {_approved_cnt()}장) -> 확보된 사진 수에 맞춰 바로 제작 진행")
     elif not raw_json.exists():
         t_ingest_total += _run_step(_build_ingest_cmd([]), CAROUSEL_DIR, "1/5 뉴스 본문 및 소스 수집", "1. 수집")
@@ -200,7 +247,7 @@ def main() -> None:
         raw_doc = json.loads(raw_json.read_text(encoding="utf-8")) if raw_json.exists() else {}
         pm_doc = json.loads(manifest_json.read_text(encoding="utf-8")) if manifest_json.exists() else {}
         unique_cnt = len(pm_doc.get("approved") or []) or len(raw_doc.get("press_photos") or [])
-        rec_cards = min(9, unique_cnt + 1) if unique_cnt >= 1 else 1
+        rec_cards = min(9, max(4, unique_cnt + 1)) if unique_cnt >= 1 else 4
         title = raw_doc.get("title") or raw_doc.get("topic") or "(제목 확인)"
         print("\n" + "=" * 60)
         print(f"[수집 요약] {title}")
@@ -214,14 +261,22 @@ def main() -> None:
     if not (1 <= args.cards <= 9):
         parser.error("--cards는 1에서 9 사이여야 합니다.")
 
-    # 확보된 사진 수에 맞춰 슬라이드 수를 유연하게 자동 조정
+    # 확보된 사진 수에 맞춰 슬라이드 수를 유연하게 자동 조정 (단, Tribute 모드는 최소 6컷 우선 유지)
     effective_cards = args.cards
     if args.photo_mode == "press_photo" and manifest_json.exists():
         pm_doc = json.loads(manifest_json.read_text(encoding="utf-8"))
+        raw_doc = json.loads(raw_json.read_text(encoding="utf-8")) if raw_json.exists() else {}
+        is_tribute = (str(raw_doc.get("editorial_mode") or "").lower() == "tribute")
         unique_cnt = len(pm_doc.get("approved") or [])
-        if unique_cnt >= 1 and effective_cards > unique_cnt + 1:
-            effective_cards = max(1, min(9, unique_cnt + 1))
-            print(f"\n[유연 분량 조정] 확보 사진 {unique_cnt}장에 맞춰 카드 장수를 {args.cards}장 -> {effective_cards}장으로 자동 조정합니다.")
+        if is_tribute and unique_cnt >= 5:
+            effective_cards = max(effective_cards, 6)
+        elif unique_cnt >= 1 and effective_cards > unique_cnt + 1:
+            adjusted = max(4, min(9, unique_cnt + 1))
+            if adjusted < effective_cards:
+                print(f"\n[유연 분량 조정] 확보 사진 {unique_cnt}장에 맞춰 카드 장수를 {args.cards}장 -> {adjusted}장으로 조정합니다 (최소 4장 보장).")
+            effective_cards = adjusted
+    if args.output_type in ("all", "carousel") and args.cards != 1:
+        effective_cards = max(4, effective_cards)
 
     # 3) 스토리보드/대본 생성
     build_cmd = [
@@ -236,6 +291,8 @@ def main() -> None:
         "magazine_fullbleed",
         "--photo-mode",
         args.photo_mode,
+        "--cover-type",
+        args.cover_type,
         "--out",
         str(bible_json),
     ]

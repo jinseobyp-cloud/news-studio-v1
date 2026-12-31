@@ -75,6 +75,23 @@ def detect_faces(image: Image.Image) -> List[Tuple[int, int, int, int]]:
         ):
             raw_boxes.append((int(w - fx - fw), int(y), int(fw), int(fh)))
 
+    # 기본 패스에서 얼굴이 안 잡힌 경우(고개 젖힘·반측면 등) 민감도를 높여 1회 보조 탐지
+    if not raw_boxes and not frontal_cas.empty():
+        for (x, y, fw, fh) in frontal_cas.detectMultiScale(
+            gray, scaleFactor=1.08, minNeighbors=3, minSize=(min_dim, min_dim)
+        ):
+            raw_boxes.append((int(x), int(y), int(fw), int(fh)))
+    if not raw_boxes and not profile_cas.empty():
+        for (x, y, fw, fh) in profile_cas.detectMultiScale(
+            gray, scaleFactor=1.08, minNeighbors=3, minSize=(min_dim, min_dim)
+        ):
+            raw_boxes.append((int(x), int(y), int(fw), int(fh)))
+        flipped = cv2.flip(gray, 1)
+        for (fx, y, fw, fh) in profile_cas.detectMultiScale(
+            flipped, scaleFactor=1.08, minNeighbors=3, minSize=(min_dim, min_dim)
+        ):
+            raw_boxes.append((int(w - fx - fw), int(y), int(fw), int(fh)))
+
     raw_boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
     merged: List[Tuple[int, int, int, int]] = []
     for box in raw_boxes:
@@ -236,6 +253,9 @@ def check_face_safe_crop(
         cx = (min_fx + max_fx2) / 2.0
 
         left = int(round(cx - target_w / 2.0))
+        # 표지·단독 인물 컷 중앙(x축 35~65%) 우선 정렬
+        center_min_x = target_w * 0.35
+        center_max_x = target_w * 0.65
         if (max_fx2 - min_fx) <= safe_span_x:
             min_allowed_left = int(round(max_fx2 - safe_max_x))
             max_allowed_left = int(round(min_fx - safe_min_x))
@@ -248,6 +268,11 @@ def check_face_safe_crop(
             left = max_x // 2
 
         left = max(0, min(max_x, left))
+
+        # 얼굴 중심이 x축 35~65% 영역 안에 들어오는지 우선 확인
+        face_cx_rel = cx - left
+        if not (center_min_x <= face_cx_rel <= center_max_x):
+            is_safe = False
 
         for f in faces:
             fx_rel = f[0] * scale - left
@@ -297,6 +322,57 @@ def render_face_aware_cover(
     return cropped
 
 
+def check_split_h_face_ratio(
+    im: Image.Image,
+    half_w: int = CARD_W // 2,
+    half_h: int = CARD_H,
+    max_face_w_ratio: float = 0.65,
+    max_orig_face_h_ratio: float = 0.40,
+) -> Tuple[bool, float, List[Tuple[int, int, int, int]]]:
+    """
+    좌우 2분할(split_h, 540x1350) 패널용 초근접 클로즈업 하드 컷 검사:
+    1) 원본 사진에서 얼굴 세로 높이가 전체 높이의 40% 초과면 탈락 (어깨/상반신 미노출)
+    2) 540x1350 분할 칸에서 얼굴 폭이 칸 폭의 65% 초과면 탈락
+    반환: (합격 여부, 얼굴폭/칸폭 비율, 감지된 얼굴 박스 리스트)
+    """
+    src = auto_trim_borders(im.convert("RGB"))
+    sw, sh = src.size
+    faces = detect_faces(src)
+    if not faces:
+        return True, 0.0, []
+    orig_fh_ratio = faces[0][3] / max(1, sh)
+    min_s = max(half_w / max(1, sw), half_h / max(1, sh))
+    fw_disp = faces[0][2] * min_s
+    ratio = fw_disp / max(1, half_w)
+    ok = (orig_fh_ratio <= max_orig_face_h_ratio) and (ratio <= max_face_w_ratio)
+    return ok, float(ratio), faces
+
+
+def _render_balanced_split_h_panel(
+    src: Image.Image,
+    face: Tuple[int, int, int, int],
+    panel_w: int,
+    panel_h: int,
+    scale: float,
+    target_eye_y: float,
+) -> Image.Image:
+    """지정된 스케일과 눈높이(target_eye_y)로 좌우 2분할 패널 1장을 정밀 크롭합니다."""
+    sw, sh = src.size
+    nw = max(panel_w, int(round(sw * scale)))
+    nh = max(panel_h, int(round(sh * scale)))
+    resized = src.resize((nw, nh), Image.Resampling.LANCZOS)
+
+    fx, fy, fw, fh = face
+    cx = (fx + fw * 0.5) * scale
+    eye_y = (fy + fh * 0.38) * scale
+
+    max_x = max(0, nw - panel_w)
+    max_y = max(0, nh - panel_h)
+    left = max(0, min(max_x, int(round(cx - panel_w / 2.0))))
+    top = max(0, min(max_y, int(round(eye_y - target_eye_y))))
+    return resized.crop((left, top, left + panel_w, top + panel_h))
+
+
 def render_split_pair_4x5(
     im1: Image.Image,
     im2: Image.Image,
@@ -308,6 +384,7 @@ def render_split_pair_4x5(
       1080x675 상단 + 1080x675 하단, 가운데 3px 흰색 가로선
     - 좌우 2분할 컷 ('split_h' / 'vertical' / 세로 인물 2장 auto):
       540x1350 좌측 + 540x1350 우측, 가운데 3px 흰색 세로선
+      + 양쪽 인물의 얼굴 크기(높이)와 눈높이(Y좌표) 자동 균형 맞춤
     """
     w1, h1 = im1.size
     w2, h2 = im2.size
@@ -336,8 +413,32 @@ def render_split_pair_4x5(
         d.line([(0, half_h), (CARD_W, half_h)], fill=(255, 255, 255), width=3)
     else:
         half_w = CARD_W // 2  # 540
-        left_im = render_face_aware_cover(im1, half_w, CARD_H)
-        right_im = render_face_aware_cover(im2, CARD_W - half_w, CARD_H)
+        right_w = CARD_W - half_w
+        src1 = auto_trim_borders(im1.convert("RGB"))
+        src2 = auto_trim_borders(im2.convert("RGB"))
+        faces1 = detect_faces(src1)
+        faces2 = detect_faces(src2)
+        if faces1 and faces2:
+            f1 = faces1[0]
+            f2 = faces2[0]
+            min_s1 = max(half_w / max(1, src1.width), CARD_H / max(1, src1.height))
+            min_s2 = max(right_w / max(1, src2.width), CARD_H / max(1, src2.height))
+            disp_fh1 = f1[3] * min_s1
+            disp_fh2 = f2[3] * min_s2
+            # 얼굴이 지나치게 커지지 않도록 최대 폭 62% 상한 내 양쪽 얼굴 크기 일치
+            max_face_h = min(half_w * 0.62, CARD_H * 0.28)
+            desired_fh = min(max(disp_fh1, disp_fh2), max_face_h)
+            s1 = max(min_s1, desired_fh / max(1, f1[3]))
+            s2 = max(min_s2, desired_fh / max(1, f2[3]))
+            # 과도한 추가 확대 방지 (min_s 대비 최대 1.55x까지만 스케일업)
+            s1 = min(s1, min_s1 * 1.55)
+            s2 = min(s2, min_s2 * 1.55)
+            target_eye_y = CARD_H * 0.28  # ~378px (양쪽 눈높이 동일 고정)
+            left_im = _render_balanced_split_h_panel(src1, f1, half_w, CARD_H, s1, target_eye_y)
+            right_im = _render_balanced_split_h_panel(src2, f2, right_w, CARD_H, s2, target_eye_y)
+        else:
+            left_im = render_face_aware_cover(src1, half_w, CARD_H)
+            right_im = render_face_aware_cover(src2, right_w, CARD_H)
         canvas.paste(left_im, (0, 0))
         canvas.paste(right_im, (half_w, 0))
         d.line([(half_w, 0), (half_w, CARD_H)], fill=(255, 255, 255), width=3)

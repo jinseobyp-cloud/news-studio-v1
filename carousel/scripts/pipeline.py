@@ -219,28 +219,57 @@ def run_preflight(bible_path: Path) -> bool:
     else:
         print("  [Gate 12] 공공·보도사진 출처 및 비상업성 검사: 통과")
 
-    # Gate 13: 1사진 1사용 잠금 & 표지 자격(cover_score >= 8) 검사
+    # Gate 13: 1카드 1고유 사진 절대 잠금 (표지+모든 본문 중복/해시 중복 0건) & 표지 자격 검사
+    def _dhash_64(img_path: Path) -> int:
+        try:
+            with Image.open(img_path) as _im:
+                _g = _im.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+                _px = list(_g.getdata())
+            _bits = 0
+            for _r in range(8):
+                _b = _r * 9
+                for _c in range(8):
+                    if _px[_b + _c] > _px[_b + _c + 1]:
+                        _bits |= 1 << (_r * 8 + _c)
+            return _bits
+        except Exception:
+            return -1
+
     slides_sorted = sorted(bible.get("slides", []), key=lambda s: s.get("index", 0))
     tot_sl = len(slides_sorted)
     seen_pids = set()
     seen_paths = set()
+    seen_hashes: List[Tuple[int, int]] = []
     dup_err = []
     for idx_i, sl in enumerate(slides_sorted, 1):
         is_end = (tot_sl >= 2 and idx_i == tot_sl) or bool(sl.get("is_ending") and tot_sl >= 2 and idx_i == tot_sl)
+        # 마지막 엔딩 카드 블러 배경만 표지 사진 재사용 허용
         if is_end:
             continue
+        if bool(sl.get("bg_reused")):
+            dup_err.append(f"카드 {idx_i} 동일 사진 재사용(bg_reused) 금지")
         pid = str(sl.get("photo_id") or "").strip()
+        sl_imgs = sl.get("image_paths") if isinstance(sl.get("image_paths"), list) and sl.get("image_paths") else [sl.get("image_path"), sl.get("image_path_2")]
         if pid:
             if pid in seen_pids:
                 dup_err.append(f"카드 {idx_i} 중복 photo_id({pid})")
             seen_pids.add(pid)
-        sl_imgs = sl.get("image_paths") if isinstance(sl.get("image_paths"), list) and sl.get("image_paths") else [sl.get("image_path"), sl.get("image_path_2")]
         for ip in sl_imgs:
-            if ip:
-                norm_ip = str(Path(str(ip)).resolve()) if Path(str(ip)).exists() else str(ip)
-                if norm_ip in seen_paths:
-                    dup_err.append(f"카드 {idx_i} 중복 이미지({Path(str(ip)).name})")
-                seen_paths.add(norm_ip)
+            if not ip:
+                continue
+            p_obj = Path(str(ip))
+            norm_ip = str(p_obj.resolve()) if p_obj.exists() else str(ip)
+            if norm_ip in seen_paths:
+                dup_err.append(f"카드 {idx_i} 중복 이미지({Path(norm_ip).name})")
+            seen_paths.add(norm_ip)
+            if p_obj.exists():
+                dh = _dhash_64(p_obj)
+                if dh >= 0:
+                    for prev_idx, prev_dh in seen_hashes:
+                        if bin(dh ^ prev_dh).count("1") <= 6:
+                            dup_err.append(f"카드 {idx_i} 이미지 해시 중복(카드 {prev_idx}와 동일 사진)")
+                            break
+                    seen_hashes.append((idx_i, dh))
     if slides_sorted and slides_sorted[0].get("visual_mode") == "press_photo" and "cover_score" in slides_sorted[0]:
         cs = int(slides_sorted[0].get("cover_score") or 0)
         _pm_path = bible_path.parent / "photo_manifest.json"
@@ -492,18 +521,29 @@ def run_full_pipeline(args) -> bool:
         except Exception:
             pass
     effective_cards = getattr(args, "cards", 0) or 0
-    if effective_cards <= 0 and raw_json.exists():
-        try:
-            _raw_data = json.loads(raw_json.read_text(encoding="utf-8"))
-            effective_cards = int(_raw_data.get("recommended_cards") or 0)
-        except Exception:
-            effective_cards = 0
-    if effective_cards <= 0:
-        effective_cards = 7
+    if effective_cards == 1:
+        # 1장 단독 카드뉴스 (B/C/D타입 등 명시적 --cards 1 요청)
+        pass
+    else:
+        # 일반 다장 카드뉴스: --cards 1 미지정 시 절대 2장(표지+엔딩)으로 끝나지 않게 최소 5장(기본 5~7장) 보장
+        if effective_cards <= 0 and raw_json.exists():
+            try:
+                _raw_data = json.loads(raw_json.read_text(encoding="utf-8"))
+                effective_cards = int(_raw_data.get("recommended_cards") or 0)
+            except Exception:
+                effective_cards = 0
+        if effective_cards <= 0:
+            effective_cards = 6
+        elif effective_cards < 5:
+            print(f"[다장 복구] 일반 카드뉴스는 표지+본문+엔딩 구성을 위해 최소 5장으로 자동 조정합니다 ({effective_cards} -> 5).")
+            effective_cards = 5
+        elif effective_cards > 7:
+            effective_cards = 7
 
+    cover_type = getattr(args, "cover_type", "type_a") or "type_a"
     build_cmd = [
         sys.executable, str(scripts_dir / "news_bible_builder.py"),
-        str(raw_json), "--cards", str(effective_cards), "--lang", args.lang, "--theme", forced_theme, "--photo-mode", photo_mode, "--out", str(bible_json)
+        str(raw_json), "--cards", str(effective_cards), "--lang", args.lang, "--theme", forced_theme, "--photo-mode", photo_mode, "--cover-type", cover_type, "--out", str(bible_json)
     ]
     if args.viral_remake:
         build_cmd += ["--viral-remake"]
@@ -548,6 +588,7 @@ def main():
     p_run.add_argument("--capture-img", default="")
     p_run.add_argument("--theme", choices=["magazine_fullbleed", "editorial_split", "default"], default="magazine_fullbleed")
     p_run.add_argument("--cards", type=int, default=0, help="카드 장수(1~9). 0이면 확보된 고유 사진 장수에 맞춰 자동 추천")
+    p_run.add_argument("--cover-type", choices=["type_a", "type_b", "type_c", "type_d", "auto"], default="type_a", help="표지 타입: type_a(기본값, 2줄) | type_b(3줄 브리핑형) | type_c(인용구/발언형) | type_d(속보/수치 배지형) | auto(자동 선정)")
     p_run.add_argument("--lang", default="ko")
 
     args = ap.parse_args()

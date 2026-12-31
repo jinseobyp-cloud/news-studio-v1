@@ -475,21 +475,22 @@ def convert_carousel_to_reels(
                 "subtext": sub_txt,
             })
 
-        # 엔딩 컷 (2.5초, 표지 사진 45% 반투명 실루엣 배경)
-        pinned_q = _shorten_ending_cta(str(bible.get("pinned_comment") or ""), max_chars=38)
-        cuts.append({
-            "cut_index": len(cuts) + 1,
-            "role": "ending",
-            "duration_sec": 2.5,
-            "image_path": selected_photos[0]["image_path"],
-            "original_filename": selected_photos[0]["original_filename"],
-            "photo_outlet": selected_photos[0]["photo_outlet"],
-            "photo_credit": "",
-            "badge": "",
-            "headline": pinned_q,
-            "subtext": f"'{profile.get('channel_name_ko', '뉴스 릴스')}' 팔로우하고 매일 핵심 뉴스 받아보세요.",
-            "ending_lead": f"오늘의 {category_ko} 핵심 브리핑",
-        })
+        editorial_mode_cur = str(bible.get("editorial_mode") or "briefing").strip().lower()
+        # 엔딩 컷: Tribute(추모) 모드에서만 정중한 추모 엔딩 유지, Briefing/Visual 일반 모드에서는 광고·팔로우 엔딩 컷 영구 제거
+        if editorial_mode_cur == "tribute":
+            cuts.append({
+                "cut_index": len(cuts) + 1,
+                "role": "ending",
+                "duration_sec": 2.5,
+                "image_path": selected_photos[0]["image_path"],
+                "original_filename": selected_photos[0]["original_filename"],
+                "photo_outlet": selected_photos[0]["photo_outlet"],
+                "photo_credit": "",
+                "badge": "",
+                "headline": "삼가 고인의 명복을 빕니다.",
+                "subtext": "스크린에 남긴 위대한 발자취를 오래 기억하겠습니다.",
+                "ending_lead": "",
+            })
         preroll_cfg = {"enabled": True, "duration_sec": 0.13}
 
     else:
@@ -518,11 +519,13 @@ def convert_carousel_to_reels(
 
     total_dur = round(sum(c["duration_sec"] for c in cuts) + (preroll_cfg["duration_sec"] if preroll_cfg["enabled"] else 0.0), 2)
 
+    editorial_mode = str(bible.get("editorial_mode") or "briefing").strip().lower()
     reels_bible: Dict[str, Any] = {
         "source_work_dir": str(work_dir),
         "date": date_str,
         "category": category,
         "category_ko": category_ko,
+        "editorial_mode": editorial_mode,
         "slug": slug,
         "title": title,
         "mode": mode,
@@ -544,10 +547,11 @@ def convert_carousel_to_reels(
         if extra not in hashtags:
             hashtags.append(extra)
     credit_line = " · ".join(credits) if credits else "보도사진"
+    fallback_comment = "삼가 고인의 명복을 빕니다." if editorial_mode == "tribute" else "여러분은 어떻게 생각하시나요?"
     caption_text = (
         f"{title}\n\n"
         f"{raw_caption}\n\n"
-        f"💬 {reels_bible['pinned_comment'] or '여러분은 어떻게 생각하시나요?'}\n\n"
+        f"💬 {reels_bible['pinned_comment'] or fallback_comment}\n\n"
         f"📸 사진 출처: {credit_line}\n"
         f"{' '.join(hashtags)}\n"
     )

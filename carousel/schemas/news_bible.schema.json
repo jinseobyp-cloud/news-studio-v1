@@ -57,6 +57,7 @@
         "brand_label": { "type": "string" },
         "channel_handle": { "type": "string" },
         "style_preset": { "type": "string" },
+        "cover_type": { "type": "string", "enum": ["type_a", "type_b", "type_c", "type_d"], "default": "type_a" },
         "photo_mode": { "type": "string" },
         "footer_source_label": { "type": "string" },
         "footer_left": { "type": "string" },
@@ -84,6 +85,7 @@
             "enum": ["dark", "navy", "warm_paper", "crimson_accent"]
           },
           "layout": { "type": "string" },
+          "cover_type": { "type": "string", "enum": ["type_a", "type_b", "type_c", "type_d"] },
           "badge": { "type": "string" },
           "number": { "type": "string" },
           "kicker": { "type": "string" },

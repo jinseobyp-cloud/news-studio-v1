@@ -445,28 +445,25 @@ def _auto_trim_borders(
     return rgb
 
 
+def _apply_tribute_monochrome(img: Image.Image, contrast: float = 1.12) -> Image.Image:
+    """Tribute(추모) 모드 전용 차분한 흑백 + 미세 대비 강조 필터."""
+    gray = img.convert("L").convert("RGB")
+    return ImageEnhance.Contrast(gray).enhance(contrast)
+
+
 def _decide_cut_layout(source: Image.Image) -> Dict[str, Any]:
     """
-    사진 비율 및 얼굴 위치를 분석해 레이아웃 모드를 결정합니다.
-    - 가로 사진(sw / sh > 1.05): 9:16 억지 확대·수평 패닝을 전면 금지하고,
-      원본 전체가 한눈에 들어오는 ambient_magazine(블러 배경 + 둥근 모서리 액자)으로 배치합니다.
-    - 세로/정방형 사진(sw / sh <= 1.05): 9:16 풀화면(portrait_fullbleed) + OpenCV 얼굴 중심 보호로 배치합니다.
+    사진 비율 및 얼굴 위치를 분석해 전 컷 풀블리드(Full-Bleed) 레이아웃 모드를 결정합니다.
+    - 작은 둥근 액자(ambient_magazine) 및 휑한 검은 여백(cinematic_letterbox) 모두 폐기!
+    - (1) 세로/정방형(sw/sh <= 1.05): 9:16 portrait_fullbleed + 얼굴 중심 Ken Burns 줌
+    - (2) 가로/와이드(sw/sh > 1.05): 9:16 세로 높이에 맞춰 화면을 빈 여백 없이 꽉 채운 상태에서
+      좌우로 부드럽게 흐르는 시네마틱 패닝(cinematic_pan)으로 통일
     """
     sw, sh = source.size
     aspect = sw / max(1, sh)
     upscale_9x16 = max(REELS_W / max(1, sw), REELS_H / max(1, sh))
 
     faces = _detect_faces(source)
-    if aspect > 1.05:
-        return {
-            "mode": "ambient_magazine",
-            "cx_norm": 0.5,
-            "cy_norm": 0.5,
-            "upscale": round(upscale_9x16, 2),
-            "faces_count": len(faces),
-            "face_box": faces[0] if faces else None,
-        }
-
     if faces:
         fx, fy, fw, fh = faces[0]
         cx_norm = (fx + fw * 0.5) / max(1, sw)
@@ -474,8 +471,10 @@ def _decide_cut_layout(source: Image.Image) -> Dict[str, Any]:
     else:
         cx_norm, cy_norm = 0.5, 0.45
 
+    mode = "cinematic_pan" if aspect > 1.05 else "portrait_fullbleed"
+
     return {
-        "mode": "portrait_fullbleed",
+        "mode": mode,
         "cx_norm": cx_norm,
         "cy_norm": cy_norm,
         "upscale": round(upscale_9x16, 2),
@@ -691,22 +690,39 @@ def _build_static_overlay_for_cut(
         cur_y = _draw_colored_lines(overlay, hl_lines, TEXT_LEFT_X, cur_y, f_hl, line_step=hl_step, base_color=WHITE)
     if sub_lines:
         sub_start_y = (cur_y - (hl_step - BODY_TITLE_FONT_SIZE) + BODY_TITLE_GAP) if hl_lines else cur_y
-        _draw_colored_lines(overlay, sub_lines, TEXT_LEFT_X, sub_start_y, f_sub, line_step=sub_step, base_color=BODY_COL)
+        end_y = _draw_colored_lines(overlay, sub_lines, TEXT_LEFT_X, sub_start_y, f_sub, line_step=sub_step, base_color=BODY_COL)
+        text_bottom_y = end_y - (sub_step - BODY_TEXT_FONT_SIZE)
+    else:
+        text_bottom_y = cur_y
 
-    # 본문 컷 하단 중앙 (x=540, y=1355) 36x36px 반투명(65%) 미니 로고
-    _paste_logo_scaled(overlay, logo_path, target_h=36, center_xy=(REELS_W // 2, BODY_MINI_LOGO_Y), opacity=0.65)
+    # 본문 마지막 줄과 하단 원형 로고(36px) 사이에 최소 34px 이상 안전 여백 확보
+    safe_mini_y = max(BODY_MINI_LOGO_Y, text_bottom_y + 34 + 18)
+    safe_mini_y = min(1390, safe_mini_y)
+    _paste_logo_scaled(overlay, logo_path, target_h=36, center_xy=(REELS_W // 2, safe_mini_y), opacity=0.65)
     return overlay, True
 
 
-def _render_ending_frame(cut: Dict[str, Any], profile: Dict[str, str], source_img: Image.Image) -> Image.Image:
-    """엔딩 컷: 표지 사진 45% 반투명 실루엣 배경 + transparent_outline 배지 + 댓글 유도 질문 1줄."""
+def _render_ending_frame(cut: Dict[str, Any], profile: Dict[str, str], source_img: Image.Image, editorial_mode: str = "briefing") -> Image.Image:
+    """엔딩 컷: 표지 사진 45% 반투명 실루엣 배경 + (Tribute 시 정중 추모 엔딩 / 일반 시 팔로우 배지)."""
     layout = _decide_cut_layout(source_img)
-    bg = _affine_zoom_crop(source_img, REELS_W, REELS_H, layout["cx_norm"], layout["cy_norm"], 1.03)
+    base_src = _apply_tribute_monochrome(source_img) if editorial_mode == "tribute" else source_img
+    bg = _affine_zoom_crop(base_src, REELS_W, REELS_H, layout["cx_norm"], layout["cy_norm"], 1.03)
     bg = bg.filter(ImageFilter.GaussianBlur(radius=6))
     canvas = bg.convert("RGBA")
-    tint = Image.new("RGBA", (REELS_W, REELS_H), (0, 0, 0, 115))
+    tint = Image.new("RGBA", (REELS_W, REELS_H), (0, 0, 0, 130 if editorial_mode == "tribute" else 115))
     canvas.alpha_composite(tint)
     draw = ImageDraw.Draw(canvas)
+
+    if editorial_mode == "tribute":
+        f_main = load_pretendard("ExtraBold", 56)
+        f_sub = load_pretendard("Regular", 34)
+        t_msg = "삼가 고인의 명복을 빕니다."
+        tw = draw.textlength(t_msg, font=f_main)
+        _draw_shadow_text(canvas, ((REELS_W - tw) / 2, 740), t_msg, f_main, (255, 255, 255, 255))
+        sub_msg = "스크린에 남긴 위대한 발자취를 오래 기억하겠습니다."
+        sw_t = draw.textlength(sub_msg, font=f_sub)
+        _draw_shadow_text(canvas, ((REELS_W - sw_t) / 2, 830), sub_msg, f_sub, (220, 224, 232, 235))
+        return canvas.convert("RGB")
 
     # 상단 안내 문구 (y >= 420)
     lead = str(cut.get("ending_lead") or "오늘의 핵심 브리핑").strip()
@@ -850,60 +866,27 @@ def _render_cut_frame(
     role: str,
     motion_type: str = "zoom_in",
     apply_scrim: bool = True,
+    monochrome: bool = False,
 ) -> Image.Image:
     """컷의 특정 진행도(0.0 ~ 1.0)에 해당하는 1080x1920 RGB 프레임을 렌더링합니다."""
+    if monochrome:
+        source = _apply_tribute_monochrome(source)
     mode = layout_info["mode"]
     cx = layout_info["cx_norm"]
     cy = layout_info["cy_norm"]
     face_box = layout_info.get("face_box")
     sw, sh = source.size
 
-    if mode == "portrait_fullbleed":
-        cur_cx, cur_cy, zoom = _compute_motion_params(
-            motion_type, cx, cy, progress, sw, sh, REELS_W, REELS_H, face_box
-        )
-        base = _affine_zoom_crop(source, REELS_W, REELS_H, cur_cx, cur_cy, zoom).convert("RGBA")
-        if apply_scrim:
-            _apply_bottom_scrim(base, y_start=int(REELS_H * 0.42), y_end=REELS_H, max_alpha=245)
-        base.alpha_composite(overlay)
-        return base.convert("RGB")
-
-    # ambient_magazine: 가로 사진 전용 — 블러 배경 + 둥근 모서리(radius 24px) 매거진 프레임 + 미세 줌인(1.00 -> 1.04)만 허용
-    canvas = (ambient_bg.copy() if ambient_bg is not None else _make_ambient_blur_bg(source)).convert("RGBA")
-
-    max_frame_w = 960
-    max_frame_h = 640
-    fit_scale = min(max_frame_w / max(1, sw), max_frame_h / max(1, sh))
-    fw = max(320, int(round(sw * fit_scale)))
-    fh = max(240, int(round(sh * fit_scale)))
-
-    t = max(0.0, min(1.0, progress))
-    eased = 1.0 - (1.0 - t) ** 2
-    subtle_zoom = 1.00 + 0.04 * eased
-    inner = _affine_zoom_crop(source, fw, fh, 0.5, 0.5, subtle_zoom)
-    rounded = _round_corners(inner, radius=24)
-
-    fx = (REELS_W - fw) // 2
-    # 화면 중앙 상단(y: 260 ~ 920px)에 배치하여 하단 자막과 겹치지 않게 보호
-    fy = 260 + max(0, (660 - fh) // 2)
-    if fy + fh > 920:
-        fy = max(260, 920 - fh)
-
-    # 은은한 드롭 섀도우
-    shadow = Image.new("RGBA", (fw + 36, fh + 36), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(shadow)
-    sd.rounded_rectangle([18, 18, fw + 18, fh + 18], radius=24, fill=(0, 0, 0, 145))
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=14))
-    canvas.alpha_composite(shadow, (fx - 18, fy - 10))
-
-    canvas.alpha_composite(rounded, (fx, fy))
-    bd = ImageDraw.Draw(canvas)
-    bd.rounded_rectangle([fx, fy, fx + fw, fy + fh], radius=24, outline=(255, 255, 255, 75), width=2)
-
+    # 전 컷 Full-Bleed 통일 (portrait_fullbleed: 줌인/줌아웃, cinematic_pan: 세로 높이 1920px 꽉 채운 좌우 패닝)
+    eff_motion = motion_type if mode == "portrait_fullbleed" else ("pan_right" if motion_type in ("zoom_in", "pan_right") else "pan_left")
+    cur_cx, cur_cy, zoom = _compute_motion_params(
+        eff_motion, cx, cy, progress, sw, sh, REELS_W, REELS_H, face_box
+    )
+    base = _affine_zoom_crop(source, REELS_W, REELS_H, cur_cx, cur_cy, zoom).convert("RGBA")
     if apply_scrim:
-        _apply_bottom_scrim(canvas, y_start=int(REELS_H * 0.42), y_end=REELS_H, max_alpha=245)
-    canvas.alpha_composite(overlay)
-    return canvas.convert("RGB")
+        _apply_bottom_scrim(base, y_start=int(REELS_H * 0.42), y_end=REELS_H, max_alpha=245)
+    base.alpha_composite(overlay)
+    return base.convert("RGB")
 
 
 def save_debug_safezone_grid(sample_frame: Image.Image, out_path: Path) -> None:
@@ -974,13 +957,21 @@ def render_reels_cover(
                 break
 
     src = _auto_trim_borders(Image.open(img_path).convert("RGB"))
+    # 모서리 미세 워터마크 자동 크롭 (하단 6% 제거 + 1.10배 상단/얼굴 중심 크롭)
+    if src.height >= 400:
+        src = src.crop((0, 0, src.width, int(round(src.height * 0.94))))
+    if str(reels_bible.get("editorial_mode") or "").lower() == "tribute":
+        src = _apply_tribute_monochrome(src)
     sw, sh = src.size
 
     # 1080x1920 Full-bleed 크롭 (얼굴이 잘리지 않도록 중앙 상단~중단 구도)
     target_ratio = REELS_W / float(REELS_H)
     src_ratio = sw / float(max(1, sh))
     faces = _detect_faces(src)
-    if faces:
+    if first_cut.get("focus_x") is not None:
+        fcx = sw * float(first_cut["focus_x"])
+        fcy = sh * float(first_cut.get("focus_y", 0.35))
+    elif faces:
         fx, fy, fw, fh = max(faces, key=lambda b: b[2] * b[3])
         fcx = fx + fw * 0.5
         fcy = fy + fh * 0.5
@@ -1084,6 +1075,7 @@ def render_reels_video(
     debug_grid = out_dir / "debug_safezone_grid.jpg"
     ffmpeg_log = out_dir / "ffmpeg_render.log"
 
+    editorial_mode = str(reels_bible.get("editorial_mode") or "briefing").strip().lower()
     fps = int(reels_bible.get("fps") or 30)
     profile = reels_bible.get("profile") or {}
     cuts = reels_bible.get("cuts") or []
@@ -1151,7 +1143,7 @@ def render_reels_video(
                 first_layout = _decide_cut_layout(first_src)
                 first_amb = _make_ambient_blur_bg(first_src) if first_layout["mode"] == "ambient_magazine" else None
                 preroll_overlay, preroll_has_scrim = _build_static_overlay_for_cut(first_meta["cut"], profile, is_preroll=True)
-                preroll_img = _render_cut_frame(first_src, first_layout, preroll_overlay, first_amb, 0.0, "cover", apply_scrim=preroll_has_scrim)
+                preroll_img = _render_cut_frame(first_src, first_layout, preroll_overlay, first_amb, 0.0, "cover", apply_scrim=preroll_has_scrim, monochrome=(editorial_mode == "tribute"))
                 preroll_buf = memoryview(np.ascontiguousarray(preroll_img))
                 for _ in range(preroll_frames):
                     proc.stdin.write(preroll_buf)
@@ -1164,10 +1156,12 @@ def render_reels_video(
                 role = meta["role"]
                 n_fr = meta["n_frames"]
                 src = _auto_trim_borders(Image.open(meta["img_path"]).convert("RGB"))
+                if role != "ending" and src.height >= 400:
+                    src = src.crop((0, 0, src.width, int(round(src.height * 0.94))))
 
                 if role == "ending":
                     cut_layouts.append("ending_silhouette")
-                    ending_img = _render_ending_frame(cut, profile, src)
+                    ending_img = _render_ending_frame(cut, profile, src, editorial_mode=editorial_mode)
                     ebuf = memoryview(np.ascontiguousarray(ending_img))
                     for _ in range(n_fr):
                         proc.stdin.write(ebuf)
@@ -1177,10 +1171,11 @@ def render_reels_video(
                     motion_type = MOTION_SEQUENCE[c_idx % len(MOTION_SEQUENCE)]
                     cut_layouts.append(f"{layout_info['mode']}({motion_type})")
                     overlay, has_scrim = _build_static_overlay_for_cut(cut, profile, is_preroll=False)
-                    ambient_bg = _make_ambient_blur_bg(src) if layout_info["mode"] == "ambient_magazine" else None
+                    ambient_bg = None
+                    is_mono = (editorial_mode == "tribute" and role == "cover")
                     for fi in range(n_fr):
                         prog = fi / max(1, n_fr - 1)
-                        frame = _render_cut_frame(src, layout_info, overlay, ambient_bg, prog, role, motion_type=motion_type, apply_scrim=has_scrim)
+                        frame = _render_cut_frame(src, layout_info, overlay, ambient_bg, prog, role, motion_type=motion_type, apply_scrim=has_scrim, monochrome=is_mono)
                         if sample_debug_frame is None and (c_idx == 0 and fi == min(15, n_fr - 1)):
                             sample_debug_frame = frame.copy()
                         proc.stdin.write(memoryview(np.ascontiguousarray(frame)))

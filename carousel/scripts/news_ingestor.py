@@ -890,6 +890,8 @@ def _extract_article_and_photo(url: str) -> dict:
                 break
 
         best_cap = img_desc_txt or alt_txt
+        if not best_cap and next_txt and any(m in next_txt for m in ("ⓒ", "사진=", "제공", "연합뉴스", "뉴스1", "뉴시스", "공동취재")):
+            best_cap = next_txt
         return {
             "alt": alt_txt,
             "img_desc": img_desc_txt,
@@ -1229,14 +1231,14 @@ def _download_valid_press_photos(candidates: list, save_dir: Path, start_idx: in
     return saved
 
 
-def _search_naver_news_urls(query: str, max_urls: int = 28) -> list:
+def _search_naver_news_urls(query: str, max_urls: int = 28, sort: int = 1) -> list:
     """네이버 뉴스 검색 결과에서 실제 국내 언론사 기사 URL(중복 도메인 최소화)을 수집."""
     import urllib.parse
     import requests
     from bs4 import BeautifulSoup
 
     encoded = urllib.parse.quote(query)
-    search_url = f"https://search.naver.com/search.naver?where=news&sort=1&query={encoded}"
+    search_url = f"https://search.naver.com/search.naver?where=news&sort={sort}&query={encoded}"
     urls = []
     seen = set()
     blocked_domains = (
@@ -1276,6 +1278,139 @@ def _search_naver_news_urls(query: str, max_urls: int = 28) -> list:
     except Exception as e:
         print(f"  [안내] 네이버 뉴스 검색 실패: {e}")
     return urls
+
+
+def _detect_editorial_mode_early(category: str, title: str, text: str = "") -> str:
+    """기사 성격에 따라 tribute / visual / briefing 에디토리얼 모드를 조기 분류."""
+    head = f"{title} {(text or '')[:400]}"
+    if any(kw in head for kw in ("별세", "타계", "영면", "사망", "부고", "작고", "ㅅ망", "추모")):
+        return "tribute"
+    if category in ("entertainment", "culture", "variety") and any(
+        kw in head for kw in ("착장", "화보", "코디", "패션", "스타일링", "산타걸", "공항패션", "드레스", "무대 의상")
+    ):
+        return "visual"
+    return "briefing"
+
+
+def _is_blocked_section_source(category: str, url: str, outlet: str, title: str, seed_title: str = "") -> str:
+    """영화·문화·연예 본질 기사 수집 시 스포츠/골프 등 무관한 섹션 출처 자동 차단."""
+    if category not in ("culture", "entertainment", "variety"):
+        return ""
+    seed_low = (seed_title or "").lower()
+    if any(k in seed_low for k in ("골프", "야구", "축구", "농구", "배구", "올림픽", "월드컵")):
+        return ""
+    u_low = (url or "").lower()
+    o_low = (outlet or "").lower()
+    t_low = (title or "").lower()
+    if any(pat in u_low for pat in ("sports.naver.com", "m.sports.naver.com", "/sports/", "/golf/", "/baseball/", "/soccer/")):
+        return f"스포츠 섹션 URL 차단({url[:50]})"
+    if any(pat in o_low for pat in ("네이버스포츠", "스포티비", "스포츠조선", "스포츠서울", "스포츠동아", "일간스포츠", "osen")):
+        # 단, 연예 기사 제목에 스포츠 섹션이 아닌 일반 보도라면 제목 키워드로 재확인
+        if any(sk in t_low for sk in ("골프", "타이거 우즈", "pga", "lpga", "스윙", "야구", "축구", "올림픽", "kbo", "mlb")):
+            return f"스포츠/골프 기사 차단({outlet})"
+    if any(sk in t_low for sk in ("타이거 우즈", "골프", "pga", "lpga", "프로야구", "프로축구", "kbo", "mlb", "올스타전")):
+        return f"무관한 스포츠/골프 키워드 차단({title[:30]})"
+    return ""
+
+
+def _search_wikimedia_commons_images(en_query: str, max_imgs: int = 3) -> list:
+    """Wikimedia Commons API로 과거 영화 스틸컷·시상식·감독 시절 등 영문 키워드 고화질 이미지를 1초 만에 검색."""
+    import urllib.parse
+    import requests
+
+    q = (en_query or "").strip()
+    if not q:
+        return []
+    api_url = (
+        "https://commons.wikimedia.org/w/api.php?"
+        + urllib.parse.urlencode({
+            "action": "query",
+            "generator": "search",
+            "gsrnamespace": "6",
+            "gsrsearch": q,
+            "gsrlimit": "8",
+            "prop": "imageinfo",
+            "iiprop": "url|size|mime",
+            "format": "json",
+        })
+    )
+    out = []
+    try:
+        resp = requests.get(api_url, headers={"User-Agent": "news-studio-v1/2.0 (editorial)"}, timeout=8)
+        if resp.status_code != 200:
+            return []
+        pages = (resp.json().get("query") or {}).get("pages") or {}
+        for _, pg in pages.items():
+            infos = pg.get("imageinfo") or []
+            if not infos:
+                continue
+            ii = infos[0]
+            mime = str(ii.get("mime") or "").lower()
+            w = int(ii.get("width") or 0)
+            h = int(ii.get("height") or 0)
+            u = str(ii.get("url") or "").strip()
+            if not u or mime not in ("image/jpeg", "image/png"):
+                continue
+            if w < 550 or h < 350 or w > 6000:
+                continue
+            out.append({"image_url": u, "title": str(pg.get("title") or q), "width": w, "height": h})
+            if len(out) >= max_imgs:
+                break
+    except Exception:
+        pass
+    return out
+
+
+def _plan_storyboard_queries(topic: str, body_text: str, editorial_mode: str, main_protagonists: list) -> list:
+    """Tribute 및 대형 인물·문화 이슈에서 5컷 스토리보드와 컷별 한국어+영문 타깃 검색 키워드를 선기획."""
+    if editorial_mode != "tribute" and not main_protagonists:
+        return []
+    try:
+        client = get_gemini_client()
+        subj = ", ".join(main_protagonists[:2]) if main_protagonists else topic
+        mode_guide = (
+            "이 기사는 추모/부고(Tribute) 기사입니다. 반드시 본문 4컷(cut_index 2, 3, 4, 5) 연대기(2: 배우 전성기·서부극, 3: 감독 데뷔·대표작, 4: 아카데미 수상 등 최고 영예, 5: 90대 말년 투혼·마지막 작품)로 기획하세요."
+            if editorial_mode == "tribute"
+            else "이 기사는 인물·문화 이슈입니다. 본문 4컷(cut_index 2, 3, 4, 5) 스토리보드로 기획하세요."
+        )
+        prompt = f"""당신은 매거진 수석 에디터입니다. 아래 기사를 바탕으로 본문 4컷(cut_index 2~5) 스토리보드와 각 컷에 맞는 한국어(`query`) + 영문(`en_query`) 사진 검색 키워드를 JSON으로 기획하세요.
+{mode_guide}
+- `query`: 한국어 언론사에서 해당 장면을 찾기 좋은 키워드.
+- `en_query`: 1960~90년대 과거 시절·영화 스틸컷·오스카 수상·감독 시절 등 아카이브 사진을 찾기 위한 영문 키워드 (예: "Clint Eastwood The Good the Bad and the Ugly", "Clint Eastwood Oscars", "Clint Eastwood film director").
+
+[주인공]: {subj}
+[기사 제목]: {topic}
+[본문 요약]: {(body_text or '')[:1500]}
+
+JSON만 출력:
+```json
+{{
+  "storyboard": [
+    {{"cut_index": 2, "headline": "소제목", "context": "핵심 내용 1줄", "query": "한국어 키워드", "en_query": "English archive keyword"}},
+    {{"cut_index": 3, "headline": "소제목", "context": "핵심 내용 1줄", "query": "한국어 키워드", "en_query": "English archive keyword"}},
+    {{"cut_index": 4, "headline": "소제목", "context": "핵심 내용 1줄", "query": "한국어 키워드", "en_query": "English archive keyword"}},
+    {{"cut_index": 5, "headline": "소제목", "context": "핵심 내용 1줄", "query": "한국어 키워드", "en_query": "English archive keyword"}}
+  ]
+}}
+```"""
+        resp = _generate_with_retry(client, prompt, models=("gemini-3.5-flash-lite", "gemini-3.5-flash"))
+        parsed = _extract_json_block(resp.text or "")
+        items = parsed.get("storyboard") or []
+        out = []
+        for idx_i, it in enumerate(items[:4], start=2):
+            q = str(it.get("query") or "").strip()
+            eq = str(it.get("en_query") or "").strip()
+            if q or eq:
+                out.append({
+                    "cut_index": int(it.get("cut_index") or idx_i),
+                    "headline": str(it.get("headline") or "").strip(),
+                    "context": str(it.get("context") or "").strip(),
+                    "query": q,
+                    "en_query": eq,
+                })
+        return out
+    except Exception:
+        return []
 
 
 def _resolve_dynamic_url_query(url: str) -> str:
@@ -1365,6 +1500,29 @@ def _check_unofficial_capture_hard_cut(img_url: str, meta: dict) -> tuple:
     return False, ""
 
 
+def _find_other_person_in_caption(cap_alt: str, main_protagonists: list, other_mentioned_people: list) -> list:
+    """캡션·alt에 주인공 외 다른 인물 이름이 명시되었는지 검사 (사건명 수식어에 주인공 이름이 함께 있더라도 타인 이름이 있으면 적발)."""
+    hits = []
+    for op in (other_mentioned_people or []):
+        if op and op not in (main_protagonists or []) and op in cap_alt:
+            hits.append(op)
+    # 직함이 바로 붙은 2~4자 한글 인명 패턴 보조 탐지 (앞 공백/문자열 시작 경계 필수)
+    title_pat = re.compile(
+        r"(?:^|[\s,·'\"(\[])([가-힣]{2,4})\s+(?:전\s+|현\s+)?(?:대법원장|대법관|헌법재판소장|헌법재판관|재판관|법원행정처장|"
+        r"국회의원|의원|위원장|대표|대변인|장관|차관|총리|대통령|변호사|교수|단장|소추위원|판사|검사|시장|지사)(?:이|가|은|는|도|와|과|\s|$)"
+    )
+    skip_words = {
+        "국회", "사법", "헌재", "대법", "정부", "여당", "야당", "법원", "경찰", "검찰", "재판", "당시", "이후", "이번", "관련",
+        "민주당", "국민의힘", "혁신당", "개혁신당", "진보당", "무소속", "소속", "동료", "선배", "후배", "현직", "전직",
+        "원내", "당내", "초선", "재선", "중진", "다선", "탄핵", "소추", "수석", "상임", "비례", "지역", "해당", "일부",
+    }
+    for m in title_pat.finditer(cap_alt):
+        cand = m.group(1)
+        if cand not in (main_protagonists or []) and cand not in skip_words and not cand.endswith(("민주당", "의힘", "혁신당", "진보당", "당", "단", "부", "원")) and cand not in hits:
+            hits.append(cand)
+    return hits
+
+
 def _check_caption_hard_cut(
     meta: dict,
     article_title: str,
@@ -1373,12 +1531,12 @@ def _check_caption_hard_cut(
 ) -> tuple:
     """
     하드 컷 규칙:
-    - 사진의 캡션(img_desc/figcaption)·alt에 타인 이름이 있고 주인공 이름이 없으면 즉시 탈락.
+    - 사진의 캡션(img_desc/figcaption)·alt에 타인 이름이 명시되어 있으면(수식어에 주인공 이름이 있더라도) 무조건 즉시 탈락.
     - 캡션·alt에 주인공 이름이 없고 기사 제목에 타인 이름이 있고 주인공 이름이 없으면 즉시 탈락.
     - 캡션·alt가 비어 있고 직전/직후 문단(prev_text/next_text)이 타인 이름표로 보이면 탈락.
     반환: (is_rejected: bool, reason: str)
     """
-    if not main_protagonists or not other_mentioned_people:
+    if not main_protagonists:
         return False, ""
 
     cap_alt = " ".join([
@@ -1389,12 +1547,22 @@ def _check_caption_hard_cut(
     title_str = str(article_title or "").strip()
 
     has_main_in_cap = any(mp in cap_alt for mp in main_protagonists)
-    hit_other_in_cap = [op for op in other_mentioned_people if op in cap_alt]
-    if hit_other_in_cap and not has_main_in_cap:
-        return True, f"HTML 캡션·alt 이름표 타인 차단({', '.join(hit_other_in_cap)} 명시, 주인공 미포함)"
+    hit_other_in_cap = _find_other_person_in_caption(cap_alt, main_protagonists, other_mentioned_people)
+    if hit_other_in_cap:
+        # 주인공이 캡션에 명시돼 있고 타인이 사건 수식어('OO 탄핵/발의/소추/반대' 등)로만 언급된 경우, AI 비전 판독으로 넘긴다.
+        if has_main_in_cap:
+            non_event_others = []
+            for op in hit_other_in_cap:
+                event_pat = re.compile(rf"{re.escape(op)}(?:\s+(?:전\s+|현\s+)?(?:대법원장|대법관|대통령|장관|대표|의원))?\s*(?:탄핵|소추|발의|심판|파면|반대|규탄|사퇴|기소|수사|재판)")
+                if not event_pat.search(cap_alt):
+                    non_event_others.append(op)
+            if non_event_others:
+                return True, f"HTML 캡션·alt 타인 명시 차단({', '.join(non_event_others)} 명시 — 주인공과 다른 인물 오보 방지)"
+        else:
+            return True, f"HTML 캡션·alt 타인 명시 차단({', '.join(hit_other_in_cap)} 명시 — 주인공과 다른 인물 오보 방지)"
 
     has_main_in_title = any(mp in title_str for mp in main_protagonists)
-    hit_other_in_title = [op for op in other_mentioned_people if op in title_str]
+    hit_other_in_title = [op for op in (other_mentioned_people or []) if op in title_str]
     if hit_other_in_title and not has_main_in_title and not has_main_in_cap:
         return True, f"기사 제목 타인 단독 차단({', '.join(hit_other_in_title)} 명시, 주인공 미포함)"
 
@@ -1402,7 +1570,7 @@ def _check_caption_hard_cut(
     if not cap_alt:
         near_txt = f"{meta.get('prev_text', '')} {meta.get('next_text', '')}".strip()
         has_main_near = any(mp in near_txt for mp in main_protagonists)
-        hit_other_near = [op for op in other_mentioned_people if op in near_txt]
+        hit_other_near = [op for op in (other_mentioned_people or []) if op in near_txt]
         if hit_other_near and not has_main_near and not has_main_in_title:
             return True, f"인접 문단 타인 이름표 차단({', '.join(hit_other_near)})"
 
@@ -1417,6 +1585,7 @@ def ingest_press_photo(
     max_articles: int = 3,
     seed_only: bool = False,
     append_existing: bool = False,
+    fast_single: bool = False,
 ) -> dict:
     """
     --photo-mode press_photo 전용 수집기:
@@ -1511,8 +1680,15 @@ def ingest_press_photo(
         else:
             search_q = rss_defaults.get(category, "한국 뉴스")
 
+    # 에디토리얼 모드 조기 판별 (tribute / visual / briefing)
+    seed_t0 = (prefetched[candidate_urls[0]].get("title", "") if (candidate_urls and candidate_urls[0] in prefetched) else "")
+    seed_b0 = (prefetched[candidate_urls[0]].get("text", "") if (candidate_urls and candidate_urls[0] in prefetched) else "")
+    editorial_mode = str(existing_raw.get("editorial_mode") or _detect_editorial_mode_early(category, seed_t0 or search_q, seed_b0))
+    storyboard_plan = list(existing_raw.get("storyboard_plan") or []) if existing_raw else []
+    url_cut_hint_map: dict = {}
+
     if seed_only and input_url and candidate_urls:
-        print(f"  [2/4] 대표 기사 단독 수집 모드(--seed-only) -> 추가 언론사 검색 생략")
+        print(f"  [2/4] 대표 기사 단독 수집 모드(--seed-only, mode={editorial_mode}) -> 추가 언론사 검색 생략")
         seed_title = prefetched[candidate_urls[0]].get("title", "") if candidate_urls[0] in prefetched else ""
         seed_text = prefetched[candidate_urls[0]].get("text", "") if candidate_urls[0] in prefetched else ""
         main_protagonists, other_mentioned_people = _extract_protagonists_and_other_people(
@@ -1525,14 +1701,14 @@ def ingest_press_photo(
             main_protagonists = []
             other_mentioned_people = []
     else:
-        print(f"  [2/4] 다중 언론사 기사 검색 중 (키워드: '{search_q}')...")
+        print(f"  [2/4] 다중 언론사 기사 검색 중 (키워드: '{search_q}', mode={editorial_mode})...")
         # 주인공 및 타인 목록 사전 추출 (제목 고정 검색 + HTML 캡션 하드 컷용)
-        seed_title = ""
-        seed_text = ""
+        seed_title = str(existing_raw.get("topic") or "") if existing_raw else ""
+        seed_text = str(existing_raw.get("source_excerpt") or "") if existing_raw else ""
         if prefetched:
             first_pre = next(iter(prefetched.values()))
-            seed_title = first_pre.get("title", "")
-            seed_text = first_pre.get("text", "")
+            seed_title = first_pre.get("title", "") or seed_title
+            seed_text = first_pre.get("text", "") or seed_text
         main_protagonists, other_mentioned_people = _extract_protagonists_and_other_people(
             seed_title or search_q, search_q, seed_text
         )
@@ -1546,6 +1722,19 @@ def ingest_press_photo(
             print(f"  [작품·이슈 중심] 대표 제목에 특정 인물 미포함 -> 작품/주제 키워드('{search_q}') 기준 수집 (참고 인물: {main_protagonists})")
             main_protagonists = []
             other_mentioned_people = []
+
+        # Tribute 또는 대형 인물·문화 이슈는 스토리보드 선기획 후 컷별 타깃 키워드 수집 병행
+        if not storyboard_plan and (editorial_mode == "tribute" or (category in ("culture", "entertainment") and main_protagonists)):
+            storyboard_plan = _plan_storyboard_queries(seed_title or search_q, seed_text, editorial_mode, main_protagonists)
+            if storyboard_plan:
+                print(f"  [스토리보드 선기획] {len(storyboard_plan)}컷 타깃 키워드 확보: {[s['query'] for s in storyboard_plan]}")
+
+        for sb_item in storyboard_plan:
+            sb_q = sb_item["query"]
+            for u in _search_naver_news_urls(sb_q, max_urls=4, sort=0):
+                if u not in candidate_urls:
+                    candidate_urls.append(u)
+                    url_cut_hint_map[u] = sb_item
 
         naver_urls = _search_naver_news_urls(search_q, max_urls=15)
         for u in naver_urls:
@@ -1561,9 +1750,30 @@ def ingest_press_photo(
                 if u not in candidate_urls:
                     candidate_urls.append(u)
 
-        # 주인공 단독 보도사진이 부족할 수 있으므로 '주인공 포토' 보조 검색도 1회 추가
+        # 2차 확장 검색: 주인공 다양한 구도(기자회견, 국회, 발언, 포토) 확보
         if main_protagonists:
-            for u in _search_naver_news_urls(f"{main_protagonists[0]} 포토", max_urls=6):
+            _lead_p = main_protagonists[0]
+            for _ext_q in (
+                f"{_lead_p} 기자회견",
+                f"{_lead_p} 국회",
+                f"{_lead_p} 발언",
+                f"{_lead_p} 포토",
+            ):
+                for u in _search_naver_news_urls(_ext_q, max_urls=6):
+                    if u not in candidate_urls:
+                        candidate_urls.append(u)
+
+        # 3차 확장 검색: 기사 맥락에 맞는 서브 피사체(관련 인물·기관·장소) 자동 확보
+        _sub_queries: list[str] = []
+        _body_blob = f"{seed_title or ''} {prefetched_excerpt if 'prefetched_excerpt' in locals() else ''}"
+        for _op in other_mentioned_people[:2]:
+            if _op and _op not in (main_protagonists or []):
+                _sub_queries.append(_op)
+        for _ctx_kw in ("국회 본회의장", "헌법재판소", "대법원", "의원총회", "국회 소통관"):
+            if _ctx_kw in _body_blob or _ctx_kw.split()[0] in _body_blob:
+                _sub_queries.append(_ctx_kw)
+        for _sq in _sub_queries[:4]:
+            for u in _search_naver_news_urls(_sq, max_urls=5):
                 if u not in candidate_urls:
                     candidate_urls.append(u)
 
@@ -1596,18 +1806,33 @@ def ingest_press_photo(
         if m_idx:
             existing_max_idx = max(existing_max_idx, int(m_idx.group(1)))
     photo_count = max(len(existing_press_photos), existing_max_idx)
-    max_total_photos = 12
-    max_articles = max(1, max_articles)
+    max_total_photos = 14
+    min_diverse_photos = 6
+    base_max_articles = max(1, max_articles)
+    expanded_max_articles = max(base_max_articles, 10)
     if existing_raw:
         print(f"  [누적 수집] 기존 기사 {len(sources)}건 / 기존 사진 {len(existing_press_photos)}장 유지 -> 새 언론사 추가 탐색")
 
     for u in candidate_urls:
-        if len(sources) >= max_articles:
+        cur_unique_cnt = len(existing_press_photos) + len(visual_rights)
+        if len(sources) >= base_max_articles and cur_unique_cnt >= min_diverse_photos:
             break
+        if len(sources) >= expanded_max_articles:
+            break
+        if len(sources) >= base_max_articles and cur_unique_cnt < min_diverse_photos:
+            print(f"    -> [사진 다양성 추가 탐색] 현재 고유 사진 {cur_unique_cnt}장 (< {min_diverse_photos}장) — 교차 검색 기사에서 다른 구도 사진 추가 확보 중...")
         if u in seen_urls:
+            continue
+        sec_block = _is_blocked_section_source(category, u, "", "", seed_title=seed_title or search_q)
+        if sec_block:
+            print(f"    -> [섹션 차단] {sec_block}")
             continue
         art = prefetched.get(u) or _extract_article_and_photo(u)
         if not art["ok"]:
+            continue
+        sec_block2 = _is_blocked_section_source(category, art.get("url", u), art.get("outlet", ""), art.get("title", ""), seed_title=seed_title or search_q)
+        if sec_block2:
+            print(f"    -> [섹션 차단] {sec_block2}")
             continue
         if existing_raw and art.get("outlet") and art["outlet"].strip() in seen_outlets:
             continue
@@ -1677,6 +1902,7 @@ def ingest_press_photo(
                     other_mentioned_people,
                 )
             lp_path = Path(p_info["local_path"])
+            sb_hint = url_cut_hint_map.get(u) or {}
             meta_entry = {
                 "filename": lp_path.name,
                 "local_path": str(lp_path),
@@ -1689,6 +1915,8 @@ def ingest_press_photo(
                 "caption": cap_text,
                 "prev_text": m_ctx.get("prev_text", ""),
                 "next_text": m_ctx.get("next_text", ""),
+                "target_cut_index": sb_hint.get("cut_index", 0),
+                "cut_context": f"{sb_hint.get('headline', '')} — {sb_hint.get('context', '')}".strip(" —") if sb_hint else "",
                 "caption_hard_cut": hard_cut,
                 "caption_rejection_reason": hc_reason,
             }
@@ -1716,6 +1944,8 @@ def ingest_press_photo(
                 "caption": cap_text,
                 "alt": m_ctx.get("alt", ""),
                 "img_desc": m_ctx.get("img_desc", ""),
+                "target_cut_index": sb_hint.get("cut_index", 0),
+                "cut_context": f"{sb_hint.get('headline', '')} — {sb_hint.get('context', '')}".strip(" —") if sb_hint else "",
                 "width": p_info["width"],
                 "height": p_info["height"],
                 "sha256": p_info["sha256"],
@@ -1739,6 +1969,386 @@ def ingest_press_photo(
             body_excerpts.append(f"[{art['outlet']}] {art['title']}: {art['text'][:cap_len]}")
         tag = f"사진 {len(saved_list)}장 OK" if saved_list else "사진 제외/없음"
         print(f"    -> [{len(sources):02d}] {art['outlet']} | {art['title'][:36]} | {tag}")
+
+    # 스토리보드 컷별 타깃 이미지 검색 실제 실행 (max_articles 제한과 별도로 각 컷별 전용 이미지 확보)
+    if storyboard_plan and not seed_only:
+        existing_cut_indices = {int(r.get("target_cut_index") or 0) for r in photo_meta_records if not r.get("caption_hard_cut")}
+        for sb_item in storyboard_plan:
+            c_idx = int(sb_item.get("cut_index") or 0)
+            sb_q = str(sb_item.get("query") or "").strip()
+            if not sb_q or c_idx in existing_cut_indices:
+                continue
+            cut_urls = _search_naver_news_urls(sb_q, max_urls=5, sort=0)
+            cut_saved_cnt = 0
+            for cu in cut_urls:
+                if cu in seen_urls:
+                    continue
+                if _is_blocked_section_source(category, cu, "", "", seed_title=seed_title or search_q):
+                    continue
+                cart = _extract_article_and_photo(cu)
+                if not cart["ok"] or not cart.get("photo_candidates"):
+                    continue
+                if _is_blocked_section_source(category, cart.get("url", cu), cart.get("outlet", ""), cart.get("title", ""), seed_title=seed_title or search_q):
+                    continue
+                if main_protagonists and not any(mp in cart.get("title", "") or mp in cart.get("text", "")[:400] for mp in main_protagonists):
+                    continue
+                seen_urls.add(cu)
+                c_saved = _download_valid_press_photos(
+                    cart["photo_candidates"],
+                    photo_dir,
+                    start_idx=photo_count + 1,
+                    seen_hashes=seen_hashes,
+                    seen_urls=seen_urls,
+                    max_count=2,
+                    referer=cart["url"],
+                )
+                c_meta_map = cart.get("photo_meta_map") or {}
+                for p_info in c_saved:
+                    src_u_key = p_info.get("source_image_url") or p_info["image_url"]
+                    m_ctx = c_meta_map.get(src_u_key) or c_meta_map.get(p_info["image_url"]) or {}
+                    cap_text = m_ctx.get("caption") or (cart.get("photo_captions") or {}).get(src_u_key, "")
+                    hard_cut, _ = _check_unofficial_capture_hard_cut(p_info["image_url"], m_ctx)
+                    if not hard_cut:
+                        hard_cut, _ = _check_caption_hard_cut(m_ctx, cart.get("title", ""), main_protagonists, other_mentioned_people)
+                    lp_path = Path(p_info["local_path"])
+                    if hard_cut:
+                        if lp_path.exists():
+                            import shutil
+                            shutil.move(str(lp_path), str(rejected_dir / lp_path.name))
+                        continue
+                    photo_count += 1
+                    cut_saved_cnt += 1
+                    c_ctx_str = f"{sb_item.get('headline', '')} — {sb_item.get('context', '')}".strip(" —")
+                    photo_meta_records.append({
+                        "filename": lp_path.name,
+                        "local_path": str(lp_path),
+                        "outlet": cart["outlet"],
+                        "article_title": cart["title"],
+                        "article_url": cart["url"],
+                        "image_url": p_info["image_url"],
+                        "alt": m_ctx.get("alt", ""),
+                        "img_desc": m_ctx.get("img_desc", ""),
+                        "caption": cap_text,
+                        "prev_text": m_ctx.get("prev_text", ""),
+                        "next_text": m_ctx.get("next_text", ""),
+                        "target_cut_index": c_idx,
+                        "cut_context": c_ctx_str,
+                        "caption_hard_cut": False,
+                        "caption_rejection_reason": "",
+                    })
+                    visual_rights.append({
+                        "photo_index": photo_count,
+                        "outlet": cart["outlet"],
+                        "article_title": cart["title"],
+                        "article_url": cart["url"],
+                        "image_url": p_info["image_url"],
+                        "original_filename": p_info["original_filename"],
+                        "local_path": p_info["local_path"],
+                        "caption": cap_text,
+                        "alt": m_ctx.get("alt", ""),
+                        "img_desc": m_ctx.get("img_desc", ""),
+                        "target_cut_index": c_idx,
+                        "cut_context": c_ctx_str,
+                        "width": p_info["width"],
+                        "height": p_info["height"],
+                        "sha256": p_info["sha256"],
+                        "rights_note": "Press photo for editorial news commentary (outlet attribution required, no commercial ad use).",
+                    })
+                if cut_saved_cnt >= 1:
+                    break
+            # 영문 키워드(en_query)로 Wikimedia Commons 과거/대표작 아카이브 이미지 보강 검색
+            en_q = str(sb_item.get("en_query") or "").strip()
+            if en_q and cut_saved_cnt == 0:
+                wm_imgs = _search_wikimedia_commons_images(en_q, max_imgs=3)
+                if wm_imgs:
+                    wm_saved = _download_valid_press_photos(
+                        [wi["image_url"] for wi in wm_imgs],
+                        photo_dir,
+                        start_idx=photo_count + 1,
+                        seen_hashes=seen_hashes,
+                        seen_urls=seen_urls,
+                        max_count=1,
+                        referer="https://commons.wikimedia.org/",
+                    )
+                    for p_info in wm_saved:
+                        lp_path = Path(p_info["local_path"])
+                        photo_count += 1
+                        cut_saved_cnt += 1
+                        c_ctx_str = f"{sb_item.get('headline', '')} — {sb_item.get('context', '')}".strip(" —")
+                        photo_meta_records.append({
+                            "filename": lp_path.name,
+                            "local_path": str(lp_path),
+                            "outlet": "Wikimedia Commons",
+                            "article_title": en_q,
+                            "article_url": "https://commons.wikimedia.org/",
+                            "image_url": p_info["image_url"],
+                            "alt": en_q,
+                            "img_desc": "",
+                            "caption": en_q,
+                            "prev_text": "",
+                            "next_text": "",
+                            "target_cut_index": c_idx,
+                            "cut_context": c_ctx_str,
+                            "caption_hard_cut": False,
+                            "caption_rejection_reason": "",
+                        })
+                        visual_rights.append({
+                            "photo_index": photo_count,
+                            "outlet": "Wikimedia Commons",
+                            "article_title": en_q,
+                            "article_url": "https://commons.wikimedia.org/",
+                            "image_url": p_info["image_url"],
+                            "original_filename": p_info["original_filename"],
+                            "local_path": p_info["local_path"],
+                            "caption": en_q,
+                            "alt": en_q,
+                            "img_desc": "",
+                            "target_cut_index": c_idx,
+                            "cut_context": c_ctx_str,
+                            "width": p_info["width"],
+                            "height": p_info["height"],
+                            "sha256": p_info["sha256"],
+                            "rights_note": "Wikimedia Commons archive photo (editorial use).",
+                        })
+            print(f"    -> [Cut {c_idx} 검색어: '{sb_q}' / '{en_q}' -> 확보 완료 ({cut_saved_cnt}장)]")
+
+    # 3) 주인공 사진 미확보 시 타깃 재검색 ("{주인공} {직함}") — 복수 주인공(2명)이면 각 인물별로 각각 1장 이상 확보
+    def _has_verified_person_photo(records: list, person_name: str) -> bool:
+        for r in records:
+            if r.get("caption_hard_cut"):
+                continue
+            c_txt = " ".join([str(r.get("caption") or ""), str(r.get("alt") or ""), str(r.get("img_desc") or "")])
+            if person_name in c_txt:
+                return True
+        return False
+
+    all_meta_so_far = [r for r in photo_meta_records if not r.get("caption_hard_cut")]
+    if existing_press_photos:
+        all_meta_so_far = list(existing_press_photos) + all_meta_so_far
+
+    missing_protagonists = [
+        mp for mp in (main_protagonists[:2] if main_protagonists else [])
+        if not _has_verified_person_photo(all_meta_so_far, mp)
+    ]
+    if missing_protagonists:
+        full_ctx = f"{sources[0].get('title', '') if sources else ''} {' '.join(body_excerpts)}"
+        for primary_p in missing_protagonists:
+            role_kw = ""
+            for rk in ("대법원장", "전 대통령", "대통령", "헌법재판소장", "국무총리", "총리", "대표", "원내대표", "장관", "위원장", "의원", "감독", "배우", "선수"):
+                if f"{primary_p} {rk}" in full_ctx:
+                    role_kw = rk
+                    break
+            target_person_q = f"{primary_p} {role_kw}".strip()
+            print(f"  [타깃 재검색] 원본 기사 내 '{primary_p}' 캡션 확인 사진 0장 -> '{target_person_q}' 타깃 검색 실행")
+            target_urls: list = []
+            # 동명이인 오보 방지: 영화·드라마·공연 등 작품명이 본문에 있으면 공식 포스터·스틸컷·출연진 쿼리 최우선 투입
+            work_title_match = re.search(r"[‘'《<]([^’'》>\n]{2,20})[’'》>]\s*(?:스틸|포스터|영화|드라마|개봉|흥행|관객|연출|제작|감독|주연)", full_ctx)
+            work_queries = []
+            if work_title_match:
+                wt = work_title_match.group(1).strip()
+                work_queries = [f"{wt} 영화 포스터", f"{wt} 스틸컷", f"{wt} 감독 주연"]
+            # 동명이인 차단: 이름 단독 검색 금지! 반드시 "{이름} {직함/소속}" 또는 "{이름} {작품명/핵심키워드}"로 맥락 결합
+            context_kw = ""
+            if work_title_match:
+                context_kw = work_title_match.group(1).strip()
+            else:
+                cat_kw_map = {
+                    "entertainment": "영화 인터뷰",
+                    "politics": "국회",
+                    "economy": "기업",
+                    "sports": "선수",
+                    "culture": "인터뷰",
+                    "variety": "방송",
+                }
+                context_kw = cat_kw_map.get(str(category or "").strip().lower(), "")
+            targeted_queries = [q for q in (
+                *work_queries,
+                f"{target_person_q} {context_kw}".strip() if context_kw else "",
+                f"{target_person_q} 인터뷰".strip() if role_kw else "",
+                f"{target_person_q} 포토".strip() if role_kw else "",
+                f"{primary_p} {context_kw} 인터뷰".strip() if context_kw else "",
+                target_person_q if role_kw else f"{primary_p} {context_kw}".strip(),
+            ) if q and q != primary_p]
+            for tq in dict.fromkeys(targeted_queries):
+                for tu in _search_naver_news_urls(tq, max_urls=10):
+                    if tu not in target_urls and tu not in seen_urls:
+                        target_urls.append(tu)
+            extra_verified = 0
+            protest_kw = ("대학생", "시위", "집회", "행진", "피켓", "규탄", "학생총회", "체포단", "촛불행동", "AI 이미지")
+            max_per_person = 2 if len(main_protagonists) >= 2 else (3 if fast_single else 4)
+            for tu in target_urls:
+                if extra_verified >= max_per_person:
+                    break
+                tart = _extract_article_and_photo(tu)
+                t_cands = tart.get("photo_candidates") or []
+                if not tart.get("ok") or not t_cands:
+                    continue
+                t_meta_map = tart.get("photo_meta_map") or {}
+                # 캡션에 해당 주인공 이름이 직접 주어로 명시되고 타인·시위 군중이 아닌 이미지 URL만 선별
+                matched_urls = []
+                for iu in t_cands:
+                    m_c = t_meta_map.get(iu) or {}
+                    c_s = " ".join([str(m_c.get("caption") or ""), str(m_c.get("alt") or ""), str(m_c.get("img_desc") or "")]).strip()
+                    if (
+                        primary_p in c_s
+                        and not _find_other_person_in_caption(c_s, main_protagonists, other_mentioned_people)
+                        and not any(pk in c_s for pk in protest_kw)
+                    ):
+                        matched_urls.append(iu)
+                if not matched_urls:
+                    continue
+                # 파일명 덮어쓰기(press_02.jpg 충돌) 방지: 현재 디렉터리 내 최대 인덱스 + 1 사용
+                existing_nums = [
+                    int(m.group(1)) for fp in photo_dir.glob("press_*.jpg")
+                    if (m := re.match(r"press_(\d+)\.jpg$", fp.name))
+                ]
+                next_start_idx = max([photo_count] + existing_nums) + 1
+                t_saved = _download_valid_press_photos(
+                    matched_urls,
+                    photo_dir,
+                    start_idx=next_start_idx,
+                    seen_hashes=seen_hashes,
+                    seen_urls=seen_urls,
+                    max_count=1 if len(main_protagonists) >= 2 else 2,
+                    referer=tart["url"],
+                )
+                for p_info in t_saved:
+                    src_u_key = p_info.get("source_image_url") or p_info["image_url"]
+                    m_ctx = t_meta_map.get(src_u_key) or t_meta_map.get(p_info["image_url"]) or {}
+                    cap_text = m_ctx.get("caption") or (tart.get("photo_captions") or {}).get(src_u_key, "")
+                    lp_path = Path(p_info["local_path"])
+                    photo_count += 1
+                    extra_verified += 1
+                    print(f"    -> [타깃 확보 OK] {lp_path.name} ({tart['outlet']}) | 캡션='{cap_text[:55]}'")
+                    photo_meta_records.append({
+                        "filename": lp_path.name,
+                        "local_path": str(lp_path),
+                        "outlet": tart["outlet"],
+                        "article_title": tart["title"],
+                        "article_url": tart["url"],
+                        "image_url": p_info["image_url"],
+                        "alt": m_ctx.get("alt", ""),
+                        "img_desc": m_ctx.get("img_desc", ""),
+                        "caption": cap_text,
+                        "prev_text": m_ctx.get("prev_text", ""),
+                        "next_text": m_ctx.get("next_text", ""),
+                        "target_cut_index": 0,
+                        "cut_context": "",
+                        "caption_hard_cut": False,
+                        "caption_rejection_reason": "",
+                    })
+                    visual_rights.append({
+                        "photo_index": photo_count,
+                        "outlet": tart["outlet"],
+                        "article_title": tart["title"],
+                        "article_url": tart["url"],
+                        "image_url": p_info["image_url"],
+                        "original_filename": p_info["original_filename"],
+                        "local_path": p_info["local_path"],
+                        "caption": cap_text,
+                        "alt": m_ctx.get("alt", ""),
+                        "img_desc": m_ctx.get("img_desc", ""),
+                        "target_cut_index": 0,
+                        "cut_context": "",
+                        "width": p_info["width"],
+                        "height": p_info["height"],
+                        "sha256": p_info["sha256"],
+                        "rights_note": "Press photo for editorial news commentary (outlet attribution required, no commercial ad use).",
+                    })
+
+        # 확보된 사진 풀(인물+기관)이 서로 다른 3장 이상 모이도록 관련 기관 전경("헌법재판소 전경", "대법원 전경" 등) 항상 보강 수집
+        # (단, 1장 카드뉴스 Fast Track 모드에서는 생략해 시간 단축)
+        inst_existing = sum(1 for r in photo_meta_records if r.get("is_institution_exterior") and not r.get("caption_hard_cut"))
+        if inst_existing < 2 and not fast_single:
+            inst_queries = []
+            for ik in ("헌법재판소", "대법원", "국회", "검찰", "경찰청", "대통령실", "청와대"):
+                if ik in full_ctx:
+                    inst_queries.append(ik)
+            if inst_queries:
+                print(f"  [기관 전경 보강] 서로 다른 사진 3장↑ 확보를 위해 {[f'{q} 전경' for q in inst_queries[:2]]} 검색 실행")
+                inst_added = 0
+                for inst_kw in inst_queries[:2]:
+                    if inst_added >= 3:
+                        break
+                    cand_inst_urls: list = []
+                    for iq in (f"{inst_kw} 전경", f"{inst_kw} 청사", inst_kw):
+                        for iu_url in _search_naver_news_urls(iq, max_urls=10):
+                            if iu_url not in seen_urls and iu_url not in cand_inst_urls:
+                                cand_inst_urls.append(iu_url)
+                    # n.news.naver.com(imgnews.pstatic.net CDN) 우선 정렬
+                    cand_inst_urls.sort(key=lambda x: 0 if "news.naver.com" in x else 1)
+                    for iu_url in cand_inst_urls:
+                        if iu_url in seen_urls:
+                            continue
+                        iart = _extract_article_and_photo(iu_url)
+                        i_cands = iart.get("photo_candidates") or []
+                        if not iart.get("ok") or not i_cands:
+                            continue
+                        i_meta_map = iart.get("photo_meta_map") or {}
+                        ext_urls = []
+                        for iu in i_cands:
+                            m_c = i_meta_map.get(iu) or {}
+                            c_s = " ".join([str(m_c.get("caption") or ""), str(m_c.get("alt") or ""), str(m_c.get("img_desc") or "")]).strip()
+                            if inst_kw in c_s and not _find_other_person_in_caption(c_s, main_protagonists, other_mentioned_people):
+                                ext_urls.append(iu)
+                        if not ext_urls:
+                            continue
+                        i_saved = _download_valid_press_photos(
+                            ext_urls,
+                            photo_dir,
+                            start_idx=photo_count + 1,
+                            seen_hashes=seen_hashes,
+                            seen_urls=seen_urls,
+                            max_count=2,
+                            referer=iart["url"],
+                        )
+                        for p_info in i_saved:
+                            src_u_key = p_info.get("source_image_url") or p_info["image_url"]
+                            m_ctx = i_meta_map.get(src_u_key) or i_meta_map.get(p_info["image_url"]) or {}
+                            cap_text = m_ctx.get("caption") or (iart.get("photo_captions") or {}).get(src_u_key, "")
+                            lp_path = Path(p_info["local_path"])
+                            photo_count += 1
+                            inst_added += 1
+                            print(f"    -> [기관 전경 확보] {lp_path.name} ({iart['outlet']}) | 캡션='{cap_text[:55]}'")
+                            photo_meta_records.append({
+                                "filename": lp_path.name,
+                                "local_path": str(lp_path),
+                                "outlet": iart["outlet"],
+                                "article_title": iart["title"],
+                                "article_url": iart["url"],
+                                "image_url": p_info["image_url"],
+                                "alt": m_ctx.get("alt", ""),
+                                "img_desc": m_ctx.get("img_desc", ""),
+                                "caption": cap_text,
+                                "prev_text": m_ctx.get("prev_text", ""),
+                                "next_text": m_ctx.get("next_text", ""),
+                                "target_cut_index": 0,
+                                "cut_context": "",
+                                "is_institution_exterior": True,
+                                "caption_hard_cut": False,
+                                "caption_rejection_reason": "",
+                            })
+                            visual_rights.append({
+                                "photo_index": photo_count,
+                                "outlet": iart["outlet"],
+                                "article_title": iart["title"],
+                                "article_url": iart["url"],
+                                "image_url": p_info["image_url"],
+                                "original_filename": p_info["original_filename"],
+                                "local_path": p_info["local_path"],
+                                "caption": cap_text,
+                                "alt": m_ctx.get("alt", ""),
+                                "img_desc": m_ctx.get("img_desc", ""),
+                                "is_institution_exterior": True,
+                                "target_cut_index": 0,
+                                "cut_context": "",
+                                "width": p_info["width"],
+                                "height": p_info["height"],
+                                "sha256": p_info["sha256"],
+                                "rights_note": "Press photo for editorial news commentary (outlet attribution required, no commercial ad use).",
+                            })
+                        if inst_added >= 3:
+                            break
 
     if not sources:
         raise RuntimeError(
@@ -1785,6 +2395,9 @@ def ingest_press_photo(
             "caption": p.get("caption", ""),
             "alt": p.get("alt", ""),
             "img_desc": p.get("img_desc", ""),
+            "is_institution_exterior": bool(p.get("is_institution_exterior", False)),
+            "target_cut_index": p.get("target_cut_index", 0),
+            "cut_context": p.get("cut_context", ""),
             "width": p["width"],
             "height": p["height"],
         }
@@ -1792,6 +2405,9 @@ def ingest_press_photo(
         if not any(ep.get("local_photo_path") == p.get("local_path") for ep in existing_press_photos)
     ]
     all_press_photos = existing_press_photos + new_press_photos
+    # 정치·사회·경제 또는 인물 기사에서는 캡션이 아예 없는 정체불명 사진의 우선순위를 최하위로 내림
+    if category in ("politics", "society", "economy") or main_protagonists:
+        all_press_photos.sort(key=lambda x: 0 if str(x.get("caption") or "").strip() else 1)
     total_valid_cnt = len(all_press_photos)
     vr_doc = {
         "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -1814,6 +2430,8 @@ def ingest_press_photo(
     return {
         "topic": sources[0]["title"] if sources else search_q,
         "category": category,
+        "editorial_mode": editorial_mode,
+        "storyboard_plan": storyboard_plan,
         "date": today_ymd,
         "ingest_mode": "press_photo",
         "photo_mode": "press_photo",
@@ -2072,6 +2690,7 @@ def main():
     ap.add_argument("--seed-only", action="store_true", help="대표 기사 1건만 우선 수집 (속도 최적화)")
     ap.add_argument("--append", action="store_true", help="기존 raw_sources.json·보도사진에 새 언론사만 누적 수집")
     ap.add_argument("--max-articles", type=int, default=3, help="최대 수집 기사 수 (기본 3: 대표 1 + 추가 최대 2곳)")
+    ap.add_argument("--fast-single", action="store_true", help="1장 카드뉴스 전용 고속 수집 모드 (인물당 최대 3장, 기관 전경 보강 생략)")
     ap.add_argument("--out", default="raw_sources.json")
     args = ap.parse_args()
 
@@ -2090,6 +2709,7 @@ def main():
                 max_articles=args.max_articles,
                 seed_only=args.seed_only,
                 append_existing=args.append,
+                fast_single=args.fast_single,
             )
         elif args.viral_remake:
             data = ingest_viral_remake(category, text_or_path=args.input_text, img_path=args.capture_img)
